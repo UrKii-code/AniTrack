@@ -23,7 +23,7 @@
     <link rel="icon" type="image/png" sizes="32x32" href="favicon.png?v=5.1">
 
     <!-- Locally Compiled Tailwind CSS (eliminates runtime CDN compilation cost) -->
-    <link rel="stylesheet" href="css/tailwind.built.css?v=8.0">
+    <link rel="stylesheet" href="css/tailwind.built.css?v=8.1">
     <!-- Google Fonts (non-blocking) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -33,7 +33,7 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
     <noscript><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"></noscript>
     <!-- Modular Website Styling -->
-    <link rel="stylesheet" href="css/style.css?v=8.0">
+    <link rel="stylesheet" href="css/style.css?v=8.1">
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-full flex flex-col antialiased selection:bg-brand-500 selection:text-white pt-safe">
 
@@ -47,7 +47,7 @@
     </div>
 
     <!-- Main Navigation Bar -->
-    <header class="sticky top-0 z-40 glass-card border-b border-slate-800/80 bg-slate-950/80 backdrop-blur-md">
+    <header class="sticky top-0 z-40 glass-card border-b border-slate-800/80 bg-slate-950/95">
         <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
             <div class="flex items-center justify-between h-16">
                 <!-- Logo -->
@@ -283,7 +283,7 @@
     </main>
 
     <!-- Modal 1: Add/Edit Entry Modal with Smart Duplicate Prevention Interception -->
-    <div id="entry-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="entry-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/95 border border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="entry-modal-content">
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
                 <h3 id="modal-title" class="text-lg font-bold text-white flex items-center gap-2">
@@ -424,7 +424,7 @@
     </div>
 
     <!-- Modal 2: Custom Link Manager Settings Modal -->
-    <div id="platforms-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="platforms-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/95 border border-slate-800 rounded-2xl w-full max-w-4xl overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="platforms-modal-content">
             
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
@@ -477,7 +477,7 @@
     </div>
 
     <!-- Modal 3: Add / Edit Platform Form Modal -->
-    <div id="platform-form-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="platform-form-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/95 border border-slate-800 rounded-2xl w-full max-w-md overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="platform-form-modal-content">
             
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
@@ -546,7 +546,7 @@
     </div>
 
     <!-- Modal 4: Generic Confirmation Dialog Modal -->
-    <div id="confirm-modal" class="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200">
+    <div id="confirm-modal" class="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100">
         <div class="glass-card bg-slate-900/98 border border-slate-800 rounded-2xl w-full max-w-sm overflow-hidden shadow-2xl p-6 space-y-4 text-center transform scale-95 transition-transform duration-200" id="confirm-modal-content">
             <div class="w-12 h-12 rounded-full bg-rose-500/10 border border-rose-500/30 text-rose-400 flex items-center justify-center mx-auto text-xl">
                 <i class="fa-solid fa-triangle-exclamation"></i>
@@ -563,7 +563,7 @@
     </div>
 
     <!-- Modal 5: Data & Backup Import/Export Modal with Watch Order Dedicated Backups -->
-    <div id="data-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/80 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="data-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/95 border border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="data-modal-content">
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
                 <h3 class="text-lg font-bold text-white flex items-center gap-2">
@@ -758,7 +758,7 @@
     </div>
 
     <!-- Modal 6: Franchise Wizard & Creation Modal -->
-    <div id="franchise-wizard-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="franchise-wizard-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/98 border border-slate-800 rounded-2xl w-full max-w-2xl overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="franchise-wizard-modal-content">
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
                 <h3 class="text-base font-bold text-white flex items-center gap-2">
@@ -824,7 +824,7 @@
     </div>
 
     <!-- Modal 7: Edit Franchise Modal -->
-    <div id="edit-franchise-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="edit-franchise-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/98 border border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="edit-franchise-modal-content">
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
                 <h3 class="text-base font-bold text-white flex items-center gap-2">
@@ -871,7 +871,7 @@
     </div>
 
     <!-- Modal 8: Change Franchise Cover Image Modal -->
-    <div id="cover-franchise-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="cover-franchise-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/98 border border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="cover-franchise-modal-content">
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
                 <h3 class="text-base font-bold text-white flex items-center gap-2">
@@ -920,7 +920,7 @@
     </div>
 
     <!-- Modal 9: Add Title to Franchise Modal (Triple Tab: Search Collection, Catalogue Search & Manual Entry) -->
-    <div id="add-franchise-entry-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="add-franchise-entry-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/98 border border-slate-800 rounded-2xl w-full max-w-xl overflow-hidden shadow-2xl transform scale-95 transition-transform duration-200 modal-sheet-mobile flex flex-col" id="add-franchise-entry-modal-content">
             <div class="flex items-center justify-between px-6 py-4 border-b border-slate-800 shrink-0">
                 <h3 class="text-base font-bold text-white flex items-center gap-2">
@@ -1024,7 +1024,7 @@
     </div>
 
     <!-- Modal 10: Dedicated PWA Installation Guide Modal for All Browsers & Devices -->
-    <div id="pwa-install-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200 modal-backdrop-mobile">
+    <div id="pwa-install-modal" class="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100 modal-backdrop-mobile">
         <div class="glass-card bg-slate-900/98 border border-slate-800 rounded-2xl w-full max-w-lg overflow-hidden shadow-2xl p-5 sm:p-6 space-y-4 text-center transform scale-95 transition-transform duration-200 modal-sheet-mobile max-h-[90vh] overflow-y-auto" id="pwa-install-modal-content">
             
             <div class="flex items-center justify-between border-b border-slate-800/80 pb-3">
@@ -1194,7 +1194,7 @@
     </div>
 
     <!-- Modal 11: Automatic Backup Confirmation Dialog -->
-    <div id="auto-backup-prompt-modal" class="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-950/85 backdrop-blur-md opacity-0 pointer-events-none transition-opacity duration-200">
+    <div id="auto-backup-prompt-modal" class="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-950/92 opacity-0 pointer-events-none transition-opacity duration-100">
         <div class="glass-card bg-slate-900/98 border border-slate-800 rounded-2xl w-full max-w-sm overflow-hidden shadow-2xl p-6 space-y-4 text-center transform scale-95 transition-transform duration-200" id="auto-backup-prompt-modal-content">
             <div class="w-14 h-14 rounded-2xl bg-gradient-to-tr from-emerald-600 to-teal-500 text-slate-950 flex items-center justify-center mx-auto text-2xl shadow-lg shadow-emerald-500/20 border border-white/20">
                 <i class="fa-solid fa-clock-rotate-left"></i>
@@ -1234,7 +1234,7 @@
     </div>
 
     <!-- Permanent Master Watch Order Database & Admin Bulk Import Manager Modal -->
-    <div id="master-db-modal" class="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-md flex items-end sm:items-center justify-center p-0 sm:p-4 opacity-0 pointer-events-none transition-opacity duration-200">
+    <div id="master-db-modal" class="fixed inset-0 z-50 bg-slate-950/92 flex items-end sm:items-center justify-center p-0 sm:p-4 opacity-0 pointer-events-none transition-opacity duration-100">
         <div id="master-db-modal-content" class="glass-card bg-slate-900/98 border border-cyber-cyan/30 rounded-t-3xl sm:rounded-2xl w-full max-w-4xl max-h-[92dvh] flex flex-col shadow-2xl overflow-hidden transform scale-95 transition-transform duration-200">
             <div class="p-4 sm:p-5 border-b border-slate-800 flex items-start justify-between gap-3 shrink-0 bg-slate-950/50">
                 <div class="min-w-0">
@@ -1297,13 +1297,13 @@
         </div>
     </div>
 
-    <!-- Structured Modular Scripts (deferred & versioned; importer-ui.js is lazy-loaded on demand) -->
-    <script defer src="js/storage.js?v=8.0"></script>
-    <script defer src="js/ui.js?v=8.0"></script>
-    <script defer src="js/catalogue.js?v=8.0"></script>
-    <script defer src="js/collection.js?v=8.0"></script>
-    <script defer src="js/watch-order-db.js?v=8.0"></script>
-    <script defer src="js/franchise.js?v=8.0"></script>
-    <script defer src="js/app.js?v=8.0"></script>
+    <!-- Structured Modular Scripts (deferred & versioned; importer-ui.js is prefetched on idle / loaded on demand) -->
+    <script defer src="js/storage.js?v=8.1"></script>
+    <script defer src="js/ui.js?v=8.1"></script>
+    <script defer src="js/catalogue.js?v=8.1"></script>
+    <script defer src="js/collection.js?v=8.1"></script>
+    <script defer src="js/watch-order-db.js?v=8.1"></script>
+    <script defer src="js/franchise.js?v=8.1"></script>
+    <script defer src="js/app.js?v=8.1"></script>
 </body>
 </html>

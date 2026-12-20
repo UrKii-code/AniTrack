@@ -455,13 +455,13 @@ const FranchiseModule = {
         const orderLabel = (window.WatchOrderDB?.ORDER_TYPE_LABELS?.[p.orderType]) || 'Recommended Order';
 
         return `
-            <div class="group glass-card rounded-xl sm:rounded-2xl overflow-hidden flex flex-col justify-between transition-all duration-300 hover:-translate-y-1 hover:shadow-xl relative border border-slate-800/90 cursor-pointer h-full" onclick="app.openFranchiseDetail('${UIModule.escapeHTML(fr.id)}')">
+            <div class="group glass-card rounded-xl sm:rounded-2xl overflow-hidden flex flex-col justify-between transition-transform duration-150 hover:-translate-y-1 hover:shadow-xl relative border border-slate-800/90 cursor-pointer h-full" onclick="app.openFranchiseDetail('${UIModule.escapeHTML(fr.id)}')">
                 <div class="relative aspect-[2/3] overflow-hidden bg-slate-900">
-                    <img src="${UIModule.escapeHTML(coverSrc)}" alt="${UIModule.escapeHTML(fr.name)}" width="240" height="360" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${fallbackSrc}';" class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105">
+                    <img src="${UIModule.escapeHTML(coverSrc)}" alt="${UIModule.escapeHTML(fr.name)}" width="240" height="360" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${fallbackSrc}';" class="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105">
                     <div class="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/30 to-transparent opacity-95"></div>
 
                     <div class="absolute top-2 left-2 z-20 flex flex-wrap items-center gap-1">
-                        ${isHidden ? `<span class="px-2 py-0.5 rounded text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 backdrop-blur-sm">Hidden</span>` : `<span class="px-2 py-0.5 rounded text-[9px] font-bold bg-cyber-cyan/20 text-cyber-cyan border border-cyber-cyan/40 backdrop-blur-sm"><i class="fa-solid fa-bolt text-[8px] mr-0.5"></i> Synced</span>`}
+                        ${isHidden ? `<span class="px-2 py-0.5 rounded text-[9px] font-bold bg-slate-950/90 text-amber-300 border border-amber-500/40">Hidden</span>` : `<span class="px-2 py-0.5 rounded text-[9px] font-bold bg-slate-950/90 text-cyber-cyan border border-cyber-cyan/40"><i class="fa-solid fa-bolt text-[8px] mr-0.5"></i> Synced</span>`}
                     </div>
 
                     <div class="absolute top-2 right-2 z-30">

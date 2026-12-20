@@ -68,6 +68,13 @@ class AniTrackApp {
         );
         this.render();
         this.syncMasterDBMatches(false);
+        // Idle-prefetch importer UI so clicking Master DB / Admin Importer opens instantly
+        const prefetch = () => this.ensureImporterLoaded().catch(() => {});
+        if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+            window.requestIdleCallback(prefetch, { timeout: 2500 });
+        } else {
+            setTimeout(prefetch, 1800);
+        }
     }
 
     // UI Helpers delegation
@@ -107,13 +114,13 @@ class AniTrackApp {
 
         window.addEventListener('click', (e) => {
             if (!e.target.closest('.platform-dropdown-btn') && !e.target.closest('.platform-dropdown-menu')) {
-                document.querySelectorAll('.platform-dropdown-menu').forEach(menu => menu.classList.add('hidden'));
+                document.querySelectorAll('.platform-dropdown-menu:not(.hidden)').forEach(menu => menu.classList.add('hidden'));
             }
             if (!e.target.closest('.card-action-btn') && !e.target.closest('.card-action-menu')) {
-                document.querySelectorAll('.card-action-menu').forEach(menu => menu.classList.add('hidden'));
+                document.querySelectorAll('.card-action-menu:not(.hidden)').forEach(menu => menu.classList.add('hidden'));
             }
             if (!e.target.closest('.anime-card-item')) {
-                document.querySelectorAll('.anime-card-item').forEach(card => card.classList.remove('active-overlay'));
+                document.querySelectorAll('.anime-card-item.active-overlay').forEach(card => card.classList.remove('active-overlay'));
             }
         });
 
@@ -616,25 +623,54 @@ class AniTrackApp {
         const entry = this.entries.find(item => item.id === id);
         if (!entry) return;
 
+        const prevStatus = entry.status;
         entry.currentProgress += 1;
         entry.updatedAt = Date.now();
 
         const isAnime = entry.category === 'anime';
         const unit = isAnime ? 'Episode' : 'Chapter';
+        let becameCompleted = false;
 
         if (entry.totalProgress > 0 && entry.currentProgress >= entry.totalProgress) {
             entry.currentProgress = entry.totalProgress;
             entry.status = 'completed';
-            this.showToast(`🎉 Completed "${this.escapeHTML(this.getEntryTitle(entry))}"!`, 'success');
+            becameCompleted = prevStatus !== 'completed';
+            this.showToast(`Completed "${this.escapeHTML(this.getEntryTitle(entry))}"!`, 'success');
         } else {
             this.showToast(`Updated "${this.escapeHTML(this.getEntryTitle(entry))}" to ${unit} ${entry.currentProgress}`, 'info');
         }
 
+        // Update just this single card in place for zero-lag instant button feedback!
+        const isCompleted = entry.status === 'completed';
+        const progressPct = entry.totalProgress > 0
+            ? Math.min(100, Math.round((entry.currentProgress / entry.totalProgress) * 100))
+            : (entry.currentProgress > 0 ? 100 : 0);
+
+        const textEl = document.getElementById(`card-progress-text-${id}`);
+        if (textEl) {
+            textEl.innerHTML = `${entry.currentProgress} <span class="text-slate-500">/ ${entry.totalProgress > 0 ? entry.totalProgress : '∞'}</span>`;
+        }
+        const barEl = document.getElementById(`card-progress-bar-${id}`);
+        if (barEl) {
+            barEl.style.width = `${progressPct}%`;
+            if (becameCompleted) {
+                barEl.className = 'h-full rounded-full bg-gradient-to-r from-emerald-500 to-teal-400';
+            }
+        }
+        if (becameCompleted) {
+            const badgeEl = document.getElementById(`card-status-${id}`);
+            if (badgeEl) {
+                badgeEl.innerHTML = `<span class="px-2 py-0.5 text-[10px] font-extrabold uppercase tracking-wider rounded-md bg-emerald-500 text-slate-950 border border-emerald-300 shadow">Completed</span>`;
+            }
+        }
+
         this.saveEntriesToStorage();
         this.syncCollectionUpdatesToFranchises(entry);
-        // Update only stats + active grid (no full tab re-render churn)
         this.renderStats();
-        this.renderGrid();
+        // Only rebuild the grid if completion moved this card out of the current status filter
+        if (becameCompleted && this.activeStatus === 'active') {
+            this.renderGrid();
+        }
     }
 
     deleteEntry(id, e) {
@@ -1844,15 +1880,21 @@ class AniTrackApp {
     }
 
     syncCollectionUpdatesToFranchises(updatedEntry) {
-        this.franchises.forEach(f => {
-            f.entries.forEach(fe => {
+        let changed = false;
+        for (let i = 0; i < this.franchises.length; i++) {
+            const entries = this.franchises[i].entries;
+            for (let j = 0; j < entries.length; j++) {
+                const fe = entries[j];
                 if (fe.collectionId === updatedEntry.id || fe.linkedCollectionId === updatedEntry.id) {
-                    fe.currentProgress = updatedEntry.currentProgress;
-                    fe.status = updatedEntry.status;
+                    if (fe.currentProgress !== updatedEntry.currentProgress || fe.status !== updatedEntry.status) {
+                        fe.currentProgress = updatedEntry.currentProgress;
+                        fe.status = updatedEntry.status;
+                        changed = true;
+                    }
                 }
-            });
-        });
-        this.saveFranchisesToStorage();
+            }
+        }
+        if (changed) this.saveFranchisesToStorage();
     }
 
     render() {
@@ -1863,10 +1905,17 @@ class AniTrackApp {
 
     renderStats() {
         const total = this.entries.length;
-        const animeCnt = this.entries.filter(i => i.category === 'anime').length;
-        const mangaCnt = this.entries.filter(i => i.category === 'manga').length;
-        const activeCnt = this.entries.filter(i => i.status === 'active').length;
-        const completedCnt = this.entries.filter(i => i.status === 'completed').length;
+        let animeCnt = 0;
+        let mangaCnt = 0;
+        let activeCnt = 0;
+        let completedCnt = 0;
+        for (let i = 0; i < total; i++) {
+            const item = this.entries[i];
+            if (item.category === 'anime') animeCnt++;
+            else if (item.category === 'manga') mangaCnt++;
+            if (item.status === 'active') activeCnt++;
+            else if (item.status === 'completed') completedCnt++;
+        }
 
         document.getElementById('stat-total').textContent = total;
         document.getElementById('stat-anime-cnt').textContent = animeCnt;
@@ -1877,11 +1926,13 @@ class AniTrackApp {
         document.getElementById('badge-anime-count').textContent = animeCnt;
         document.getElementById('badge-manga-count').textContent = mangaCnt;
         const activeMasterItems = FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs);
-        const masterCoveredIds = new Set(activeMasterItems.map(x => x.id));
-        const standaloneCustomCount = this.franchises.filter(f => {
-            const match = FranchiseModule.findMatchingMasterFranchise(f);
-            return !(match && masterCoveredIds.has(match.id));
-        }).length;
+        const masterCoveredIds = this.franchises.length > 0 ? new Set(activeMasterItems.map(x => x.id)) : null;
+        const standaloneCustomCount = this.franchises.length > 0
+            ? this.franchises.filter(f => {
+                const match = FranchiseModule.findMatchingMasterFranchise(f);
+                return !(match && masterCoveredIds.has(match.id));
+            }).length
+            : 0;
         document.getElementById('badge-franchise-count').textContent = activeMasterItems.length + standaloneCustomCount;
     }
 
@@ -1890,26 +1941,26 @@ class AniTrackApp {
         const mangaTab = document.getElementById('cat-tab-manga');
         const francTab = document.getElementById('cat-tab-franchise');
 
-        const baseClass = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold transition-all duration-200 text-slate-400 hover:text-white whitespace-nowrap shrink-0 sm:shrink";
+        const baseClass = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2 sm:px-3.5 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-semibold transition-colors duration-100 text-slate-400 hover:text-white whitespace-nowrap shrink-0 sm:shrink";
 
         animeTab.className = baseClass;
         mangaTab.className = baseClass;
         francTab.className = baseClass;
 
         if (this.activeCategory === 'anime') {
-            animeTab.className = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold transition-all duration-200 bg-brand-600 text-white shadow-lg shadow-brand-600/30 glow-cyan whitespace-nowrap shrink-0 sm:shrink";
+            animeTab.className = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors duration-100 bg-brand-600 text-white shadow-lg shadow-brand-600/30 glow-cyan whitespace-nowrap shrink-0 sm:shrink";
         } else if (this.activeCategory === 'manga') {
-            mangaTab.className = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold transition-all duration-200 bg-cyber-pink text-white shadow-lg shadow-pink-600/30 glow-pink whitespace-nowrap shrink-0 sm:shrink";
+            mangaTab.className = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm font-bold transition-colors duration-100 bg-cyber-pink text-white shadow-lg shadow-pink-600/30 glow-pink whitespace-nowrap shrink-0 sm:shrink";
         } else if (this.activeCategory === 'franchise') {
-            francTab.className = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm transition-all duration-200 bg-gradient-to-r from-cyber-cyan to-brand-500 text-slate-950 font-bold shadow-lg shadow-cyan-500/20 whitespace-nowrap shrink-0 sm:shrink";
+            francTab.className = "flex-1 min-w-0 lg:flex-initial flex items-center justify-center gap-1 sm:gap-1.5 px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm transition-colors duration-100 bg-gradient-to-r from-cyber-cyan to-brand-500 text-slate-950 font-bold shadow-lg shadow-cyan-500/20 whitespace-nowrap shrink-0 sm:shrink";
         }
 
         ['all', 'active', 'completed'].forEach(st => {
             const el = document.getElementById(`status-tab-${st}`);
             if (this.activeStatus === st) {
-                el.className = "px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-200 bg-slate-800 text-slate-100 border border-slate-700 shadow-sm";
+                el.className = "px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors duration-100 bg-slate-800 text-slate-100 border border-slate-700 shadow-sm";
             } else {
-                el.className = "px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-all duration-200 text-slate-400 hover:text-white";
+                el.className = "px-3.5 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors duration-100 text-slate-400 hover:text-white";
             }
         });
 
@@ -2303,7 +2354,7 @@ class AniTrackApp {
         if (e) e.stopPropagation();
         const menu = document.getElementById(`platform-menu-${entryId}`);
         if (!menu) return;
-        document.querySelectorAll('.platform-dropdown-menu').forEach(m => {
+        document.querySelectorAll('.platform-dropdown-menu:not(.hidden)').forEach(m => {
             if (m !== menu) m.classList.add('hidden');
         });
         menu.classList.toggle('hidden');
@@ -2313,7 +2364,7 @@ class AniTrackApp {
         if (e) e.stopPropagation();
         const menu = document.getElementById(`card-menu-${entryId}`);
         if (!menu) return;
-        document.querySelectorAll('.card-action-menu').forEach(m => {
+        document.querySelectorAll('.card-action-menu:not(.hidden)').forEach(m => {
             if (m !== menu) m.classList.add('hidden');
         });
         menu.classList.toggle('hidden');
@@ -2942,7 +2993,7 @@ class AniTrackApp {
         if (this._importerLoadPromise) return this._importerLoadPromise;
         this._importerLoadPromise = new Promise((resolve, reject) => {
             const script = document.createElement('script');
-            script.src = 'js/importer-ui.js?v=8.0';
+            script.src = 'js/importer-ui.js?v=8.1';
             script.async = true;
             script.onload = () => {
                 if (window.ImporterUI) resolve(window.ImporterUI);

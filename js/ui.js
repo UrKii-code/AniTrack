@@ -50,7 +50,7 @@ const UIModule = {
             borderColor = 'border-rose-500/30';
         }
 
-        toast.className = `glass-card bg-slate-900/95 border ${borderColor} p-3.5 rounded-xl shadow-xl flex items-center gap-3 text-xs font-semibold text-slate-100 pointer-events-auto transform translate-y-2 opacity-0 transition-all duration-300`;
+        toast.className = `glass-card bg-slate-900/95 border ${borderColor} p-3.5 rounded-xl shadow-xl flex items-center gap-3 text-xs font-semibold text-slate-100 pointer-events-auto opacity-0 transition-opacity duration-150`;
         toast.innerHTML = `
             <i class="fa-solid ${iconClass} text-base"></i>
             <span class="flex-grow">${message}</span>
@@ -58,11 +58,11 @@ const UIModule = {
 
         container.appendChild(toast);
 
-        setTimeout(() => toast.classList.remove('translate-y-2', 'opacity-0'), 10);
+        requestAnimationFrame(() => toast.classList.remove('opacity-0'));
         setTimeout(() => {
-            toast.classList.add('opacity-0', 'translate-y-2');
-            setTimeout(() => toast.remove(), 300);
-        }, 3500);
+            toast.classList.add('opacity-0');
+            setTimeout(() => toast.remove(), 180);
+        }, 3000);
     },
 
     openModal(modalId, entryId = null) {
