@@ -2993,7 +2993,7 @@ class AniTrackApp {
         if (this._importerLoadPromise) return this._importerLoadPromise;
         this._importerLoadPromise = new Promise((resolve, reject) => {
             const script = document.createElement('script');
-            script.src = 'js/importer-ui.js?v=8.1';
+            script.src = 'js/importer-ui.js?v=8.2';
             script.async = true;
             script.onload = () => {
                 if (window.ImporterUI) resolve(window.ImporterUI);

@@ -12,6 +12,7 @@ const ImporterUI = {
     activeTab: 'browse', // 'browse' | 'admin'
     adminToken: null, // In-memory only!
     authStatus: { configured: false, mode: 'needs_setup', authenticated: false },
+    authError: '',
     browseState: {
         page: 1,
         limit: 24,
@@ -359,57 +360,114 @@ const ImporterUI = {
     },
 
     async submitBootstrap(e) {
-        e.preventDefault();
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
         return this.runGuarded('auth-bootstrap', async () => {
             const pwInput = document.getElementById('admin-bootstrap-pw');
-            const submitBtn = e.target?.querySelector?.('button[type="submit"]');
+            const submitBtn = document.getElementById('admin-bootstrap-submit');
+            const errEl = document.getElementById('admin-auth-error');
             const password = pwInput ? pwInput.value : '';
-            if (submitBtn) submitBtn.disabled = true;
+
+            const showErr = (msg) => {
+                this.authError = msg;
+                if (errEl) {
+                    errEl.textContent = msg;
+                    errEl.classList.remove('hidden');
+                }
+                this.toast(this.esc(msg), 'error');
+            };
+
+            if (password.length < 8) {
+                showErr('Admin password must be at least 8 characters long.');
+                if (pwInput) pwInput.focus();
+                return;
+            }
+
+            this.authError = '';
+            if (errEl) errEl.classList.add('hidden');
+            const origLabel = submitBtn ? submitBtn.textContent : '';
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Saving...';
+            }
             try {
                 const res = await this.fetchWithTimeout('/api/admin/auth/bootstrap', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password })
                 });
-                const data = await res.json();
+                const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || 'Setup failed.');
                 this.adminToken = data.token;
                 this.authStatus = { configured: true, mode: 'claimed', authenticated: true };
+                this.authError = '';
                 if (pwInput) pwInput.value = '';
                 this.toast('Admin password configured & signed in!', 'success');
                 await this.fetchAdminDashboard();
             } catch (err) {
-                this.toast(this.esc(err.message), 'error');
+                const msg = err && err.message ? err.message : 'Could not set admin password.';
+                showErr(msg);
+                // Refresh auth status in case the server mode changed (e.g. ADMIN_PASSCODE is active)
+                await this.checkAuthStatus();
             } finally {
-                if (submitBtn) submitBtn.disabled = false;
+                if (submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = origLabel || 'Set Admin Password & Unlock';
+                }
             }
         });
     },
 
     async submitLogin(e) {
-        e.preventDefault();
+        if (e && typeof e.preventDefault === 'function') e.preventDefault();
         return this.runGuarded('auth-login', async () => {
             const pwInput = document.getElementById('admin-login-pw');
-            const submitBtn = e.target?.querySelector?.('button[type="submit"]');
+            const submitBtn = document.getElementById('admin-login-submit');
+            const errEl = document.getElementById('admin-auth-error');
             const password = pwInput ? pwInput.value : '';
-            if (submitBtn) submitBtn.disabled = true;
+
+            const showErr = (msg) => {
+                this.authError = msg;
+                if (errEl) {
+                    errEl.textContent = msg;
+                    errEl.classList.remove('hidden');
+                }
+                this.toast(this.esc(msg), 'error');
+            };
+
+            if (!password) {
+                showErr('Please enter your admin password.');
+                if (pwInput) pwInput.focus();
+                return;
+            }
+
+            this.authError = '';
+            if (errEl) errEl.classList.add('hidden');
+            const origLabel = submitBtn ? submitBtn.textContent : '';
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = 'Checking...';
+            }
             try {
                 const res = await this.fetchWithTimeout('/api/admin/auth/login', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password })
                 });
-                const data = await res.json();
+                const data = await res.json().catch(() => ({}));
                 if (!res.ok) throw new Error(data.error || 'Invalid password.');
                 this.adminToken = data.token;
                 this.authStatus.authenticated = true;
+                this.authError = '';
                 if (pwInput) pwInput.value = '';
                 this.toast('Signed in as Admin', 'success');
                 await this.fetchAdminDashboard();
             } catch (err) {
-                this.toast(this.esc(err.message), 'error');
+                showErr(err && err.message ? err.message : 'Invalid password.');
             } finally {
-                if (submitBtn) submitBtn.disabled = false;
+                if (submitBtn) {
+                    submitBtn.disabled = false;
+                    submitBtn.textContent = origLabel || 'Unlock Admin Import Manager';
+                }
             }
         });
     },
@@ -732,9 +790,10 @@ const ImporterUI = {
         if (!panel) return;
 
         if (!this.authStatus.authenticated) {
+            const errBox = `<div id="admin-auth-error" class="${this.authError ? '' : 'hidden '}text-[11px] text-rose-200 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2 leading-snug">${this.esc(this.authError)}</div>`;
             if (this.authStatus.mode === 'needs_setup') {
                 panel.innerHTML = `
-                    <form onsubmit="ImporterUI.submitBootstrap(event)" class="max-w-md mx-auto my-6 bg-slate-950/90 border border-cyber-cyan/30 rounded-2xl p-5 space-y-3">
+                    <form novalidate onsubmit="ImporterUI.submitBootstrap(event)" class="max-w-md mx-auto my-6 bg-slate-950/90 border border-cyber-cyan/30 rounded-2xl p-5 space-y-3">
                         <div class="flex items-center gap-2 text-cyber-cyan font-bold text-sm">
                             <i class="fa-solid fa-shield-halved"></i>
                             <span>First-Run Admin Setup</span>
@@ -742,13 +801,17 @@ const ImporterUI = {
                         <p class="text-xs text-slate-400 leading-relaxed">
                             No <code>ADMIN_PASSCODE</code> secret is configured yet. Create an admin password once (stored hashed on the server with scrypt) to lock the Bulk Franchise Import Manager.
                         </p>
-                        <input id="admin-bootstrap-pw" type="password" minlength="8" required placeholder="Choose admin password (min 8 chars)" class="w-full bg-slate-900 border border-slate-700 focus:border-cyber-cyan rounded-xl px-3 py-2 text-xs text-white outline-none">
-                        <button type="submit" class="w-full py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-cyber-cyan to-brand-500 text-slate-950 hover:brightness-110">Set Admin Password &amp; Unlock</button>
+                        <input id="admin-bootstrap-pw" type="password" autocomplete="new-password" placeholder="Choose admin password (min 8 chars)" class="w-full bg-slate-900 border border-slate-700 focus:border-cyber-cyan rounded-xl px-3 py-2.5 text-xs text-white outline-none">
+                        ${errBox}
+                        <button id="admin-bootstrap-submit" type="submit" class="w-full py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-cyber-cyan to-brand-500 text-slate-950 hover:brightness-110 active:scale-95 transition-transform cursor-pointer">Set Admin Password &amp; Unlock</button>
                     </form>
                 `;
             } else {
+                const envHint = this.authStatus.mode === 'env'
+                    ? `<div class="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 leading-snug">Password is currently locked by the <code>ADMIN_PASSCODE</code> server environment secret. If you just removed it in Secrets, refresh or restart/republish the app to switch to First-Run Admin Setup.</div>`
+                    : '';
                 panel.innerHTML = `
-                    <form onsubmit="ImporterUI.submitLogin(event)" class="max-w-md mx-auto my-6 bg-slate-950/90 border border-indigo-500/30 rounded-2xl p-5 space-y-3">
+                    <form novalidate onsubmit="ImporterUI.submitLogin(event)" class="max-w-md mx-auto my-6 bg-slate-950/90 border border-indigo-500/30 rounded-2xl p-5 space-y-3">
                         <div class="flex items-center gap-2 text-indigo-300 font-bold text-sm">
                             <i class="fa-solid fa-lock"></i>
                             <span>Admin Sign-In Required</span>
@@ -756,8 +819,10 @@ const ImporterUI = {
                         <p class="text-xs text-slate-400 leading-relaxed">
                             Bulk Chiaki importing, CSV/JSON database updates, and full exports are restricted to authenticated admins.
                         </p>
-                        <input id="admin-login-pw" type="password" required placeholder="Enter admin password" class="w-full bg-slate-900 border border-slate-700 focus:border-indigo-400 rounded-xl px-3 py-2 text-xs text-white outline-none">
-                        <button type="submit" class="w-full py-2 rounded-xl text-xs font-bold bg-indigo-500 hover:bg-indigo-400 text-white">Unlock Admin Import Manager</button>
+                        ${envHint}
+                        <input id="admin-login-pw" type="password" autocomplete="current-password" placeholder="Enter admin password" class="w-full bg-slate-900 border border-slate-700 focus:border-indigo-400 rounded-xl px-3 py-2.5 text-xs text-white outline-none">
+                        ${errBox}
+                        <button id="admin-login-submit" type="submit" class="w-full py-2.5 rounded-xl text-xs font-bold bg-indigo-500 hover:bg-indigo-400 text-white active:scale-95 transition-transform cursor-pointer">Unlock Admin Import Manager</button>
                     </form>
                 `;
             }

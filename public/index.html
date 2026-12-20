@@ -23,7 +23,7 @@
     <link rel="icon" type="image/png" sizes="32x32" href="favicon.png?v=5.1">
 
     <!-- Locally Compiled Tailwind CSS (eliminates runtime CDN compilation cost) -->
-    <link rel="stylesheet" href="css/tailwind.built.css?v=8.1">
+    <link rel="stylesheet" href="css/tailwind.built.css?v=8.2">
     <!-- Google Fonts (non-blocking) -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -33,12 +33,12 @@
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css" media="print" onload="this.media='all'">
     <noscript><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"></noscript>
     <!-- Modular Website Styling -->
-    <link rel="stylesheet" href="css/style.css?v=8.1">
+    <link rel="stylesheet" href="css/style.css?v=8.2">
 </head>
 <body class="bg-slate-950 text-slate-100 min-h-full flex flex-col antialiased selection:bg-brand-500 selection:text-white pt-safe">
 
-    <!-- Toast Notifications Container -->
-    <div id="toast-container" class="fixed top-3 left-3 right-3 sm:left-auto sm:right-5 sm:top-5 z-50 flex flex-col gap-2.5 max-w-sm pointer-events-none"></div>
+    <!-- Toast Notifications Container (above all modals) -->
+    <div id="toast-container" class="fixed top-3 left-3 right-3 sm:left-auto sm:right-5 sm:top-5 z-[10000] flex flex-col gap-2.5 max-w-sm pointer-events-none"></div>
 
     <!-- Offline Status Indicator Banner -->
     <div id="offline-banner" class="hidden bg-amber-500/20 border-b border-amber-500/30 text-amber-300 text-xs py-2 px-4 text-center font-semibold flex items-center justify-center gap-2">
@@ -1298,12 +1298,12 @@
     </div>
 
     <!-- Structured Modular Scripts (deferred & versioned; importer-ui.js is prefetched on idle / loaded on demand) -->
-    <script defer src="js/storage.js?v=8.1"></script>
-    <script defer src="js/ui.js?v=8.1"></script>
-    <script defer src="js/catalogue.js?v=8.1"></script>
-    <script defer src="js/collection.js?v=8.1"></script>
-    <script defer src="js/watch-order-db.js?v=8.1"></script>
-    <script defer src="js/franchise.js?v=8.1"></script>
-    <script defer src="js/app.js?v=8.1"></script>
+    <script defer src="js/storage.js?v=8.2"></script>
+    <script defer src="js/ui.js?v=8.2"></script>
+    <script defer src="js/catalogue.js?v=8.2"></script>
+    <script defer src="js/collection.js?v=8.2"></script>
+    <script defer src="js/watch-order-db.js?v=8.2"></script>
+    <script defer src="js/franchise.js?v=8.2"></script>
+    <script defer src="js/app.js?v=8.2"></script>
 </body>
 </html>
