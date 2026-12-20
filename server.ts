@@ -6,14 +6,67 @@ import { masterDB, type UserMatchItem } from './server/master-db.ts';
 import { chiakiImporter } from './server/chiaki-importer.ts';
 import {
     bootstrapAdminPassword,
+    bootstrapRateLimiter,
     getAdminAuthStatus,
     loginAdmin,
+    loginRateLimiter,
     logoutAdmin,
     requireAdmin
 } from './server/admin-auth.ts';
+import { DATA_DIR } from './server/master-db.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
 const isProd = process.env.NODE_ENV === 'production';
+
+function normalizeOrigin(raw: string): string {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    try {
+        const parsed = new URL(str);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+        return parsed.origin;
+    } catch {
+        return '';
+    }
+}
+
+function parseAllowedOrigins(): Set<string> {
+    const raw = (process.env.ALLOWED_ORIGINS || '').trim();
+    const set = new Set<string>();
+    if (raw) {
+        for (const entry of raw.split(',')) {
+            const norm = normalizeOrigin(entry);
+            if (norm) set.add(norm);
+        }
+    }
+    return set;
+}
+
+function isOriginAllowed(origin: string, reqHost: string | undefined, allowedSet: Set<string>): boolean {
+    const norm = normalizeOrigin(origin);
+    if (!norm) return false;
+    if (allowedSet.has(norm)) return true;
+
+    // Allow same-origin requests (e.g., AI Studio preview or direct backend hosting)
+    if (reqHost) {
+        try {
+            if (new URL(norm).host.toLowerCase() === reqHost.toLowerCase()) return true;
+        } catch {
+            // ignore
+        }
+    }
+
+    // In local development only, allow localhost/127.0.0.1 origins when ALLOWED_ORIGINS is unset
+    if (!isProd && allowedSet.size === 0) {
+        try {
+            const host = new URL(norm).hostname;
+            if (host === 'localhost' || host === '127.0.0.1') return true;
+        } catch {
+            // ignore
+        }
+    }
+    return false;
+}
 
 async function startServer(): Promise<void> {
     masterDB.init();
@@ -22,10 +75,60 @@ async function startServer(): Promise<void> {
     const app = express();
     app.set('trust proxy', true);
 
+    const allowedOrigins = parseAllowedOrigins();
+
+    // Strict env-configured CORS middleware (never sends wildcard "*" for authenticated routes)
+    app.use('/api', (req, res, next) => {
+        const origin = typeof req.headers.origin === 'string' ? req.headers.origin : '';
+        res.setHeader('Vary', 'Origin');
+
+        if (origin) {
+            const allowed = isOriginAllowed(origin, req.get('host'), allowedOrigins);
+            if (!allowed) {
+                if (req.method === 'OPTIONS' || (req.path.startsWith('/admin/') && req.method !== 'GET')) {
+                    res.status(403).json({ error: 'Origin not allowed by CORS policy.' });
+                    return;
+                }
+            } else {
+                res.setHeader('Access-Control-Allow-Origin', normalizeOrigin(origin));
+                res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+                res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+                res.setHeader('Access-Control-Max-Age', '600');
+            }
+        }
+
+        if (req.method === 'OPTIONS') {
+            res.status(204).end();
+            return;
+        }
+        next();
+    });
+
     // Default safe JSON limit; admin bulk import routes use a higher explicit limit
     app.use('/api/admin/db', express.json({ limit: '25mb' }));
     app.use('/api/admin/db/import-csv', express.text({ type: ['text/csv', 'text/plain'], limit: '25mb' }));
     app.use(express.json({ limit: '2mb' }));
+
+    // =====================================================
+    // HEALTH CHECK (for Render / hosting probes)
+    // =====================================================
+    app.get('/api/health', (_req, res) => {
+        const stats = masterDB.getStats();
+        const auth = getAdminAuthStatus();
+        res.json({
+            ok: true,
+            service: 'anitrack-api',
+            uptimeSeconds: Math.round(process.uptime()),
+            dataDirCustom: Boolean((process.env.DATA_DIR || '').trim()),
+            dataDirExists: fs.existsSync(DATA_DIR),
+            masterDB: {
+                totalFranchises: stats.totalFranchises,
+                totalEntries: stats.totalEntries
+            },
+            authMode: auth.mode,
+            timestamp: new Date().toISOString()
+        });
+    });
 
     // =====================================================
     // PUBLIC READ-ONLY MASTER WATCH ORDER DATABASE API
@@ -83,16 +186,21 @@ async function startServer(): Promise<void> {
         res.json(getAdminAuthStatus(req));
     });
 
-    app.post('/api/admin/auth/bootstrap', (req, res) => {
-        const result = bootstrapAdminPassword(req.body?.password);
-        if (!result.ok) {
-            res.status(400).json({ error: result.error });
-            return;
+    app.post('/api/admin/auth/bootstrap', bootstrapRateLimiter, (req, res) => {
+        try {
+            const result = bootstrapAdminPassword(req.body?.password);
+            if (!result.ok) {
+                res.status(400).json({ error: result.error });
+                return;
+            }
+            res.json({ ok: true, token: result.token, expiresAt: result.expiresAt });
+        } catch (err) {
+            console.error('Admin bootstrap storage error:', err);
+            res.status(500).json({ error: 'Unable to persist admin credentials. Check DATA_DIR disk permissions.' });
         }
-        res.json({ ok: true, token: result.token, expiresAt: result.expiresAt });
     });
 
-    app.post('/api/admin/auth/login', (req, res) => {
+    app.post('/api/admin/auth/login', loginRateLimiter, (req, res) => {
         const result = loginAdmin(req.body?.password);
         if (!result.ok) {
             res.status(401).json({ error: result.error });
@@ -216,7 +324,7 @@ async function startServer(): Promise<void> {
         res.send(JSON.stringify(data, null, 2));
     });
 
-    // Serve Vite in dev mode or static dist/ in production
+    // Serve Vite in dev mode, static dist/ in production, or API-only response if dist/ is not present (e.g. Render API service)
     if (!isProd) {
         const { createServer: createViteServer } = await import('vite');
         const vite = await createViteServer({
@@ -226,14 +334,24 @@ async function startServer(): Promise<void> {
         app.use(vite.middlewares);
     } else {
         const distDir = path.resolve(process.cwd(), 'dist');
-        app.use(express.static(distDir));
-        app.get('*', (req, res) => {
-            if (req.path.startsWith('/api/')) {
+        const indexPath = path.join(distDir, 'index.html');
+        if (fs.existsSync(indexPath)) {
+            app.use(express.static(distDir));
+            app.get('*', (req, res) => {
+                if (req.path.startsWith('/api/')) {
+                    res.status(404).json({ error: 'API route not found.' });
+                    return;
+                }
+                res.sendFile(indexPath);
+            });
+        } else {
+            app.get('/', (_req, res) => {
+                res.json({ ok: true, service: 'anitrack-api', health: '/api/health' });
+            });
+            app.use('/api/*', (_req, res) => {
                 res.status(404).json({ error: 'API route not found.' });
-                return;
-            }
-            res.sendFile(path.join(distDir, 'index.html'));
-        });
+            });
+        }
     }
 
     app.listen(PORT, '0.0.0.0', () => {

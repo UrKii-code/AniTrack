@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import vm from 'node:vm';
 
-export const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = path.resolve(
+    (process.env.DATA_DIR || '').trim() || path.resolve(process.cwd(), 'data')
+);
 export const MASTER_DB_FILE = path.resolve(DATA_DIR, 'master-watch-orders.json');
 
 export type EntryRole = 'essential' | 'optional' | 'recap' | 'side_story';

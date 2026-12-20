@@ -11,8 +11,21 @@
 const ImporterUI = {
     activeTab: 'browse', // 'browse' | 'admin'
     adminToken: null, // In-memory only!
-    authStatus: { configured: false, mode: 'needs_setup', authenticated: false },
+    authStatus: { configured: false, mode: 'needs_setup', authenticated: false, expiresAt: null },
     authError: '',
+    BACKEND_UNAVAILABLE_MSG: 'Admin backend is unavailable. Please check the server connection.',
+    apiUrl(apiPath) {
+        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.buildUrl === 'function') {
+            return window.ApiConfig.buildUrl(apiPath);
+        }
+        return apiPath;
+    },
+    isBackendConfigured() {
+        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.isConfigured === 'function') {
+            return window.ApiConfig.isConfigured();
+        }
+        return true;
+    },
     browseState: {
         page: 1,
         limit: 24,
@@ -194,9 +207,12 @@ const ImporterUI = {
                 source: this.browseState.source,
                 verification: this.browseState.verification
             });
+            if (!this.isBackendConfigured()) {
+                throw new Error(this.BACKEND_UNAVAILABLE_MSG);
+            }
             const [statsRes, listRes] = await Promise.all([
-                this.fetchWithTimeout('/api/master/stats', { cache: 'no-store', signal: controller.signal }, 10000),
-                this.fetchWithTimeout(`/api/master/franchises?${params.toString()}`, { cache: 'no-store', signal: controller.signal }, 12000)
+                this.fetchWithTimeout(this.apiUrl('/api/master/stats'), { cache: 'no-store', signal: controller.signal }, 10000),
+                this.fetchWithTimeout(this.apiUrl(`/api/master/franchises?${params.toString()}`), { cache: 'no-store', signal: controller.signal }, 12000)
             ]);
             if (controller.signal.aborted) return;
             if (statsRes.ok) {
@@ -345,24 +361,30 @@ const ImporterUI = {
     // ADMIN AUTHENTICATION (In-memory Bearer session)
     // =====================================================
     async checkAuthStatus() {
+        if (!this.isBackendConfigured()) {
+            this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false, expiresAt: null };
+            this.authError = this.BACKEND_UNAVAILABLE_MSG;
+            if (this.activeTab === 'admin') this.renderAdminPanel();
+            return;
+        }
         try {
-            const res = await this.fetchWithTimeout('/api/admin/auth/status', {
+            const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/status'), {
                 headers: this.authHeaders(),
                 cache: 'no-store'
             }, 8000);
             const ct = res.headers.get('content-type') || '';
             if (res.ok && ct.includes('application/json')) {
                 this.authStatus = await res.json();
+                if (!this.authStatus.authenticated && this.adminToken) {
+                    this.adminToken = null;
+                }
             } else {
-                const detail = !res.ok
-                    ? `Admin API returned HTTP ${res.status}.`
-                    : 'Admin backend API is not active on this URL (received HTML instead of JSON).';
-                this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false };
-                this.authError = detail;
+                this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false, expiresAt: null };
+                this.authError = this.BACKEND_UNAVAILABLE_MSG;
             }
-        } catch (err) {
-            this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false };
-            this.authError = err && err.message ? err.message : 'Unable to reach Admin API server.';
+        } catch {
+            this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false, expiresAt: null };
+            this.authError = this.BACKEND_UNAVAILABLE_MSG;
         }
         if (this.activeTab === 'admin') this.renderAdminPanel();
     },
@@ -398,7 +420,7 @@ const ImporterUI = {
                 submitBtn.textContent = 'Saving...';
             }
             try {
-                const res = await this.fetchWithTimeout('/api/admin/auth/bootstrap', {
+                const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/bootstrap'), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password })
@@ -408,14 +430,14 @@ const ImporterUI = {
                 if (!res.ok) {
                     const fallback = ct.includes('application/json')
                         ? `Setup failed (HTTP ${res.status}).`
-                        : `Setup failed: server returned HTTP ${res.status} (backend API missing or unreachable).`;
+                        : this.BACKEND_UNAVAILABLE_MSG;
                     throw new Error(data.error || fallback);
                 }
                 if (!data.token) {
-                    throw new Error('Setup failed: invalid response from server (no session token received).');
+                    throw new Error(this.BACKEND_UNAVAILABLE_MSG);
                 }
                 this.adminToken = data.token;
-                this.authStatus = { configured: true, mode: 'claimed', authenticated: true };
+                this.authStatus = { configured: true, mode: 'claimed', authenticated: true, expiresAt: data.expiresAt || null };
                 this.authError = '';
                 if (pwInput) pwInput.value = '';
                 this.toast('Admin password configured & signed in!', 'success');
@@ -465,7 +487,7 @@ const ImporterUI = {
                 submitBtn.textContent = 'Checking...';
             }
             try {
-                const res = await this.fetchWithTimeout('/api/admin/auth/login', {
+                const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/login'), {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password })
@@ -475,14 +497,15 @@ const ImporterUI = {
                 if (!res.ok) {
                     const fallback = ct.includes('application/json')
                         ? `Sign-in failed (HTTP ${res.status}).`
-                        : `Sign-in failed: server returned HTTP ${res.status} (backend API missing or unreachable).`;
+                        : this.BACKEND_UNAVAILABLE_MSG;
                     throw new Error(data.error || fallback);
                 }
                 if (!data.token) {
-                    throw new Error('Sign-in failed: invalid response from server.');
+                    throw new Error(this.BACKEND_UNAVAILABLE_MSG);
                 }
                 this.adminToken = data.token;
                 this.authStatus.authenticated = true;
+                this.authStatus.expiresAt = data.expiresAt || null;
                 this.authError = '';
                 if (pwInput) pwInput.value = '';
                 this.toast('Signed in as Admin', 'success');
@@ -502,15 +525,20 @@ const ImporterUI = {
         return this.runGuarded('auth-logout', async () => {
             this.stopPolling();
             try {
-                await this.fetchWithTimeout('/api/admin/auth/logout', {
-                    method: 'POST',
-                    headers: this.authHeaders()
-                }, 8000);
+                if (this.isBackendConfigured()) {
+                    await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/logout'), {
+                        method: 'POST',
+                        headers: this.authHeaders()
+                    }, 8000);
+                }
             } catch {
                 // ignore
             }
             this.adminToken = null;
             this.dashboard = null;
+            this.authStatus.authenticated = false;
+            this.authStatus.expiresAt = null;
+            this.authError = '';
             await this.checkAuthStatus();
             this.toast('Signed out of Admin Importer', 'info');
         });
@@ -520,15 +548,17 @@ const ImporterUI = {
     // ADMIN IMPORT MANAGER DASHBOARD
     // =====================================================
     async fetchAdminDashboard() {
-        if (!this.authStatus.authenticated) return;
+        if (!this.authStatus.authenticated || !this.isBackendConfigured()) return;
         try {
-            const res = await this.fetchWithTimeout('/api/admin/import/status', {
+            const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/import/status'), {
                 headers: this.authHeaders(),
                 cache: 'no-store'
             }, 10000);
             if (res.status === 401) {
                 this.adminToken = null;
                 this.authStatus.authenticated = false;
+                this.authStatus.expiresAt = null;
+                this.authError = 'Admin session expired. Please sign in again.';
                 this.stopPolling();
                 this.renderAdminPanel();
                 return;
@@ -543,7 +573,8 @@ const ImporterUI = {
             this.renderAdminPanel();
             this.syncPolling();
         } catch (err) {
-            this.toast(this.esc(err.message), 'error');
+            this.stopPolling();
+            this.toast(this.esc(err.message || this.BACKEND_UNAVAILABLE_MSG), 'error');
         }
     },
 
@@ -565,7 +596,10 @@ const ImporterUI = {
     },
 
     async adminPost(path, body = {}, timeoutMs = 20000) {
-        const res = await this.fetchWithTimeout(path, {
+        if (!this.isBackendConfigured()) {
+            throw new Error(this.BACKEND_UNAVAILABLE_MSG);
+        }
+        const res = await this.fetchWithTimeout(this.apiUrl(path), {
             method: 'POST',
             headers: this.authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(body)
@@ -750,7 +784,7 @@ const ImporterUI = {
         return this.runGuarded('upload-csv', async () => {
             try {
                 const csvText = await file.text();
-                const res = await this.fetchWithTimeout(`/api/admin/db/import-csv?updateExisting=${upd}`, {
+                const res = await this.fetchWithTimeout(this.apiUrl(`/api/admin/db/import-csv?updateExisting=${upd}`), {
                     method: 'POST',
                     headers: this.authHeaders({ 'Content-Type': 'text/csv' }),
                     body: csvText
@@ -775,7 +809,7 @@ const ImporterUI = {
     async deleteFranchise(id) {
         return this.runGuarded(`delete-${id}`, async () => {
             try {
-                const res = await this.fetchWithTimeout(`/api/admin/db/franchises/${encodeURIComponent(id)}`, {
+                const res = await this.fetchWithTimeout(this.apiUrl(`/api/admin/db/franchises/${encodeURIComponent(id)}`), {
                     method: 'DELETE',
                     headers: this.authHeaders()
                 }, 12000);
@@ -792,7 +826,7 @@ const ImporterUI = {
     async exportFullDatabase() {
         return this.runGuarded('export-db', async () => {
             try {
-                const res = await this.fetchWithTimeout('/api/admin/db/export', {
+                const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/db/export'), {
                     headers: this.authHeaders(),
                     cache: 'no-store'
                 }, 30000);
@@ -818,16 +852,18 @@ const ImporterUI = {
         if (!this.authStatus.authenticated) {
             const errBox = `<div id="admin-auth-error" class="${this.authError ? '' : 'hidden '}text-[11px] text-rose-200 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2 leading-snug">${this.esc(this.authError)}</div>`;
             if (this.authStatus.mode === 'backend_unavailable') {
+                const cfgHint = !this.isBackendConfigured()
+                    ? `<p class="text-[11px] text-slate-400 leading-relaxed">If this site is hosted on GitHub Pages, deploy the Node.js backend (for example on Render) and set <code>DEFAULT_PRODUCTION_API_BASE_URL</code> in <code>js/api-config.js</code>.</p>`
+                    : '';
                 panel.innerHTML = `
                     <div class="max-w-md mx-auto my-6 bg-slate-950/90 border border-amber-500/30 rounded-2xl p-5 space-y-3">
                         <div class="flex items-center gap-2 text-amber-300 font-bold text-sm">
                             <i class="fa-solid fa-plug-circle-xmark"></i>
-                            <span>Admin Server Unavailable</span>
+                            <span>Admin Backend Unavailable</span>
                         </div>
-                        <p class="text-xs text-slate-400 leading-relaxed">
-                            The Admin Import Manager requires the live backend API server (<code>/api/admin/auth/*</code>). It cannot save an admin password while offline or on a static-only copy.
-                        </p>
-                        ${errBox}
+                        <p class="text-xs text-amber-100 leading-relaxed font-semibold">${this.esc(this.BACKEND_UNAVAILABLE_MSG)}</p>
+                        ${cfgHint}
+                        <p class="text-[11px] text-slate-500 leading-relaxed">Your Anime, Manga, and Watch Order tracking continue to work normally offline.</p>
                         <button type="button" onclick="ImporterUI.authError=''; ImporterUI.checkAuthStatus();" class="w-full py-2.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer">Retry Connection</button>
                     </div>
                 `;

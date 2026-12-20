@@ -1392,16 +1392,30 @@ const WatchOrderDB = {
         return this.MASTER_FRANCHISES[fr.id];
     },
 
+    _hasBackend() {
+        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.isConfigured === 'function') {
+            return window.ApiConfig.isConfigured();
+        }
+        return true;
+    },
+
+    _apiUrl(apiPath) {
+        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.buildUrl === 'function') {
+            return window.ApiConfig.buildUrl(apiPath);
+        }
+        return apiPath;
+    },
+
     async syncStatsFromServer(force = false) {
-        if (typeof fetch !== 'function') return null;
+        if (typeof fetch !== 'function' || !this._hasBackend()) return null;
         if (!force && this.serverStats && (Date.now() - this._statsFetchedAt < 30000)) {
             return this.serverStats;
         }
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
         const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
         try {
-            const res = await fetch('/api/master/stats', { cache: 'no-store', signal: ctrl?.signal });
-            if (!res.ok) return null;
+            const res = await fetch(this._apiUrl('/api/master/stats'), { cache: 'no-store', signal: ctrl?.signal });
+            if (!res.ok || !(res.headers.get('content-type') || '').includes('application/json')) return null;
             this.serverStats = await res.json();
             this._statsFetchedAt = Date.now();
             return this.serverStats;
@@ -1413,7 +1427,7 @@ const WatchOrderDB = {
     },
 
     async syncMatchedWithServer(userEntries = [], force = false) {
-        if (typeof fetch !== 'function') return { matched: 0, connected: false, changed: false };
+        if (typeof fetch !== 'function' || !this._hasBackend()) return { matched: 0, connected: false, changed: false };
         const animeEntries = (Array.isArray(userEntries) ? userEntries : [])
             .filter(e => (e.category || 'anime') === 'anime');
         const items = animeEntries.map(e => ({
@@ -1455,9 +1469,9 @@ const WatchOrderDB = {
             const prevVersion = this._dbVersion;
 
             const [statsRes, matchRes] = await Promise.all([
-                statsStale || force ? fetch('/api/master/stats', { cache: 'no-store', signal: ctrl?.signal }) : Promise.resolve(null),
+                statsStale || force ? fetch(this._apiUrl('/api/master/stats'), { cache: 'no-store', signal: ctrl?.signal }) : Promise.resolve(null),
                 items.length > 0 && (force || sig !== this._lastMatchSig)
-                    ? fetch('/api/master/match', {
+                    ? fetch(this._apiUrl('/api/master/match'), {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ items }),
@@ -1467,7 +1481,7 @@ const WatchOrderDB = {
             ]);
 
             let statsChanged = false;
-            if (statsRes && statsRes.ok) {
+            if (statsRes && statsRes.ok && (statsRes.headers.get('content-type') || '').includes('application/json')) {
                 this.serverStats = await statsRes.json();
                 this._statsFetchedAt = Date.now();
                 statsChanged = this.serverStats.totalFranchises !== prevStatsCount || this.serverStats.totalEntries !== prevStatsEntries;
@@ -1508,12 +1522,12 @@ const WatchOrderDB = {
     },
 
     async fetchFranchiseDetail(franchiseId) {
-        if (typeof fetch !== 'function' || !franchiseId) return null;
+        if (typeof fetch !== 'function' || !franchiseId || !this._hasBackend()) return null;
         const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
         const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
         try {
-            const res = await fetch(`/api/master/franchises/${encodeURIComponent(franchiseId)}`, { cache: 'no-store', signal: ctrl?.signal });
-            if (!res.ok) return null;
+            const res = await fetch(this._apiUrl(`/api/master/franchises/${encodeURIComponent(franchiseId)}`), { cache: 'no-store', signal: ctrl?.signal });
+            if (!res.ok || !(res.headers.get('content-type') || '').includes('application/json')) return null;
             const fr = await res.json();
             return this.registerServerFranchise(fr);
         } catch {

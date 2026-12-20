@@ -2,8 +2,8 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Request, Response, NextFunction } from 'express';
+import { DATA_DIR } from './master-db.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
 const AUTH_FILE = path.resolve(DATA_DIR, 'admin-auth.json');
 
 interface StoredAdminHash {
@@ -101,15 +101,19 @@ export function getAdminAuthStatus(req?: Request): {
     configured: boolean;
     mode: 'env' | 'claimed' | 'needs_setup';
     authenticated: boolean;
+    expiresAt: number | null;
 } {
     const envPass = getEnvPasscode();
     const stored = readStoredHash();
     const mode = envPass ? 'env' : stored ? 'claimed' : 'needs_setup';
     const token = req ? extractBearerToken(req) : null;
+    const valid = isSessionValid(token);
+    const rec = valid && token ? sessions.get(token) : undefined;
     return {
         configured: mode !== 'needs_setup',
         mode,
-        authenticated: isSessionValid(token)
+        authenticated: valid,
+        expiresAt: rec ? rec.expiresAt : null
     };
 }
 
@@ -127,7 +131,16 @@ export function bootstrapAdminPassword(password: string): { ok: boolean; error?:
     ensureDataDir();
     const { salt, hash } = hashPassword(trimmed);
     const payload: StoredAdminHash = { salt, hash, createdAt: new Date().toISOString() };
-    fs.writeFileSync(AUTH_FILE, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600 });
+    try {
+        // Exclusive creation ('wx') guarantees only the very first setup request can claim admin access
+        fs.writeFileSync(AUTH_FILE, JSON.stringify(payload, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    } catch (err: unknown) {
+        const code = err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code) : '';
+        if (code === 'EEXIST') {
+            return { ok: false, error: 'Admin password has already been claimed.' };
+        }
+        throw err;
+    }
     const session = createSession();
     return { ok: true, token: session.token, expiresAt: session.expiresAt };
 }
@@ -174,3 +187,48 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
     }
     next();
 }
+
+interface RateBucket {
+    count: number;
+    resetAt: number;
+}
+
+function createAuthRateLimiter(maxAttempts: number, windowMs: number, message: string) {
+    const buckets = new Map<string, RateBucket>();
+
+    return (req: Request, res: Response, next: NextFunction): void => {
+        const now = Date.now();
+        // Prune expired buckets opportunistically to keep memory bounded
+        if (buckets.size > 500) {
+            for (const [key, b] of buckets.entries()) {
+                if (b.resetAt <= now) buckets.delete(key);
+            }
+        }
+        const ip = String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+        let bucket = buckets.get(ip);
+        if (!bucket || bucket.resetAt <= now) {
+            bucket = { count: 0, resetAt: now + windowMs };
+            buckets.set(ip, bucket);
+        }
+        bucket.count += 1;
+        if (bucket.count > maxAttempts) {
+            const retryAfterSec = Math.max(1, Math.ceil((bucket.resetAt - now) / 1000));
+            res.setHeader('Retry-After', String(retryAfterSec));
+            res.status(429).json({ error: message, retryAfterSeconds: retryAfterSec });
+            return;
+        }
+        next();
+    };
+}
+
+export const loginRateLimiter = createAuthRateLimiter(
+    10,
+    15 * 60 * 1000,
+    'Too many login attempts. Please wait a few minutes and try again.'
+);
+
+export const bootstrapRateLimiter = createAuthRateLimiter(
+    5,
+    15 * 60 * 1000,
+    'Too many setup attempts. Please wait a few minutes and try again.'
+);
