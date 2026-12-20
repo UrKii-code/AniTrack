@@ -161,6 +161,19 @@ class MasterDatabaseStore {
     private initialized = false;
     private saveTimer: ReturnType<typeof setTimeout> | null = null;
     private dirty = false;
+    private _statsCache: {
+        totalFranchises: number;
+        totalEntries: number;
+        verifiedChiaki: number;
+        curatedBaseline: number;
+        manualImports: number;
+        incompleteCount: number;
+        entriesWithMalId: number;
+        entriesWithAnilistId: number;
+        lastUpdatedAt: string;
+        storageBytes: number;
+        sourceLimitation: string;
+    } | null = null;
 
     init(): void {
         if (this.initialized) return;
@@ -333,6 +346,7 @@ class MasterDatabaseStore {
         for (const fr of this.franchises.values()) {
             this.indexFranchise(fr);
         }
+        this._statsCache = null;
     }
 
     private indexFranchise(fr: MasterFranchiseRecord): void {
@@ -383,6 +397,7 @@ class MasterDatabaseStore {
         fs.writeFileSync(tmpPath, JSON.stringify(payload), 'utf8');
         fs.renameSync(tmpPath, MASTER_DB_FILE);
         this.dirty = false;
+        this._statsCache = null;
     }
 
     hasChiakiGroup(groupId: string): boolean {
@@ -415,6 +430,8 @@ class MasterDatabaseStore {
         sourceLimitation: string;
     } {
         this.init();
+        if (this._statsCache) return this._statsCache;
+
         let totalEntries = 0;
         let verifiedChiaki = 0;
         let curatedBaseline = 0;
@@ -445,7 +462,7 @@ class MasterDatabaseStore {
             storageBytes = 0;
         }
 
-        return {
+        this._statsCache = {
             totalFranchises: this.franchises.size,
             totalEntries,
             verifiedChiaki,
@@ -458,6 +475,7 @@ class MasterDatabaseStore {
             storageBytes,
             sourceLimitation: 'Chiaki does not provide a public API or a complete index of all anime franchises. Automated discovery covers all pages of Chiaki’s public "popular" and "large" group listings, plus on-demand lookup by group ID or MyAnimeList ID and manual JSON/CSV imports.'
         };
+        return this._statsCache;
     }
 
     listFranchises(opts: {
@@ -681,6 +699,7 @@ class MasterDatabaseStore {
 
             this.franchises.set(fr.id, fr);
             this.indexFranchise(fr);
+            this._statsCache = null;
             this.lastUpdatedAt = now;
             if (opts.flushNow) this.saveSync();
             else this.scheduleSave();
@@ -788,6 +807,7 @@ class MasterDatabaseStore {
         }
 
         this.indexFranchise(existing);
+        this._statsCache = null;
         this.lastUpdatedAt = now;
         if (opts.flushNow) this.saveSync();
         else this.scheduleSave();

@@ -1067,6 +1067,7 @@ const WatchOrderDB = {
         if (!patchObj || !Array.isArray(patchObj.franchises)) return;
         this._customUpdates = patchObj;
         patchObj.franchises.forEach(def => this._registerFranchiseDef(def, true));
+        this.rebuildIndexes();
     },
 
     importFranchiseUpdateJSON(payload) {
@@ -1101,6 +1102,7 @@ const WatchOrderDB = {
             franchises: storedPatches
         };
         this._customUpdates = patchBundle;
+        this.rebuildIndexes();
 
         return {
             patchBundle,
@@ -1148,9 +1150,140 @@ const WatchOrderDB = {
         };
     },
 
+    _entriesByFranchise: new Map(),
+    _idxByMal: new Map(),
+    _idxByAnilist: new Map(),
+    _idxByKitsu: new Map(),
+    _idxByTitle: new Map(),
+    _allFranchisesCache: null,
+    _dbVersion: 0,
+    _lastMatchSig: null,
+    _matchAbortCtrl: null,
+    _statsFetchedAt: 0,
+
+    _normIndexTitle(str) {
+        if (window.UIModule && typeof UIModule.normalizeTitle === 'function') {
+            return UIModule.normalizeTitle(str);
+        }
+        return String(str || '').toLowerCase().replace(/[^a-z0-9\s]/g, ' ').replace(/\s+/g, ' ').trim();
+    },
+
+    _addRevIndex(map, key, frId) {
+        if (!key) return;
+        let set = map.get(key);
+        if (!set) {
+            set = new Set();
+            map.set(key, set);
+        }
+        set.add(frId);
+    },
+
+    _indexSingleEntry(e) {
+        if (!e || !e.franchiseId) return;
+        const fid = e.franchiseId;
+        if (e.externalIds?.mal) this._addRevIndex(this._idxByMal, String(e.externalIds.mal), fid);
+        if (e.externalIds?.anilist) this._addRevIndex(this._idxByAnilist, String(e.externalIds.anilist), fid);
+        if (e.externalIds?.kitsu) this._addRevIndex(this._idxByKitsu, String(e.externalIds.kitsu), fid);
+        const candidates = [
+            e.titles?.english,
+            e.titles?.romanji,
+            e.titles?.japanese,
+            ...(Array.isArray(e.titles?.alternatives) ? e.titles.alternatives : [])
+        ];
+        for (let i = 0; i < candidates.length; i++) {
+            const raw = String(candidates[i] || '').trim();
+            if (!raw) continue;
+            if (/[^\x00-\x7F]/.test(raw)) {
+                this._addRevIndex(this._idxByTitle, raw.toLowerCase().replace(/\s+/g, ''), fid);
+            }
+            const norm = this._normIndexTitle(raw);
+            if (norm) this._addRevIndex(this._idxByTitle, norm, fid);
+        }
+    },
+
+    rebuildIndexes() {
+        this._entriesByFranchise.clear();
+        this._idxByMal.clear();
+        this._idxByAnilist.clear();
+        this._idxByKitsu.clear();
+        this._idxByTitle.clear();
+        this._allFranchisesCache = null;
+
+        const allEntries = Object.values(this.MASTER_ENTRIES);
+        for (let i = 0; i < allEntries.length; i++) {
+            const e = allEntries[i];
+            if (!e || !e.franchiseId) continue;
+            let list = this._entriesByFranchise.get(e.franchiseId);
+            if (!list) {
+                list = [];
+                this._entriesByFranchise.set(e.franchiseId, list);
+            }
+            list.push(e);
+            this._indexSingleEntry(e);
+        }
+        this._dbVersion++;
+    },
+
+    getVersion() {
+        this.init();
+        if (this._entriesByFranchise.size === 0 && Object.keys(this.MASTER_ENTRIES).length > 0) {
+            this.rebuildIndexes();
+        }
+        return this._dbVersion;
+    },
+
+    findCandidateFranchiseIds(userAnimeEntries = []) {
+        this.init();
+        if (this._entriesByFranchise.size === 0 && Object.keys(this.MASTER_ENTRIES).length > 0) {
+            this.rebuildIndexes();
+        }
+        const candidates = new Set();
+        for (let i = 0; i < userAnimeEntries.length; i++) {
+            const u = userAnimeEntries[i];
+            if (!u || (u.category && u.category !== 'anime')) continue;
+            const mal = u.externalIds?.mal ? String(u.externalIds.mal) : (u.source?.provider === 'mal' && u.source?.providerId ? String(u.source.providerId) : null);
+            const ani = u.externalIds?.anilist ? String(u.externalIds.anilist) : (u.source?.provider === 'anilist' && u.source?.providerId ? String(u.source.providerId) : null);
+            const kit = u.externalIds?.kitsu ? String(u.externalIds.kitsu) : (u.source?.provider === 'kitsu' && u.source?.providerId ? String(u.source.providerId) : null);
+            if (mal) {
+                const hits = this._idxByMal.get(mal);
+                if (hits) hits.forEach(id => candidates.add(id));
+            }
+            if (ani) {
+                const hits = this._idxByAnilist.get(ani);
+                if (hits) hits.forEach(id => candidates.add(id));
+            }
+            if (kit) {
+                const hits = this._idxByKitsu.get(kit);
+                if (hits) hits.forEach(id => candidates.add(id));
+            }
+            const tList = [
+                u.titleEnglish, u.titleRomanji, u.titleJapanese, u.title,
+                u.titles?.english, u.titles?.romanji, u.titles?.japanese,
+                ...(Array.isArray(u.titles?.alternatives) ? u.titles.alternatives : [])
+            ];
+            for (let j = 0; j < tList.length; j++) {
+                const raw = String(tList[j] || '').trim();
+                if (!raw) continue;
+                if (/[^\x00-\x7F]/.test(raw)) {
+                    const hits = this._idxByTitle.get(raw.toLowerCase().replace(/\s+/g, ''));
+                    if (hits) hits.forEach(id => candidates.add(id));
+                }
+                const norm = this._normIndexTitle(raw);
+                if (norm) {
+                    const hits = this._idxByTitle.get(norm);
+                    if (hits) hits.forEach(id => candidates.add(id));
+                }
+            }
+        }
+        return candidates;
+    },
+
     getAllFranchises() {
         this.init();
-        return Object.values(this.MASTER_FRANCHISES);
+        if (!this._allFranchisesCache) {
+            this._allFranchisesCache = Object.values(this.MASTER_FRANCHISES);
+        }
+        return this._allFranchisesCache;
     },
 
     getFranchiseById(id) {
@@ -1165,7 +1298,10 @@ const WatchOrderDB = {
 
     getAllEntriesForFranchise(franchiseId) {
         this.init();
-        return Object.values(this.MASTER_ENTRIES).filter(e => e.franchiseId === franchiseId);
+        if (this._entriesByFranchise.size === 0 && Object.keys(this.MASTER_ENTRIES).length > 0) {
+            this.rebuildIndexes();
+        }
+        return this._entriesByFranchise.get(franchiseId) || [];
     },
 
     getAvailableOrderTypes(franchiseId) {
@@ -1212,9 +1348,10 @@ const WatchOrderDB = {
         };
 
         const entries = Array.isArray(fr.entries) ? fr.entries : [];
+        const frList = [];
         entries.forEach((e, idx) => {
             if (!e || !e.entryId) return;
-            this.MASTER_ENTRIES[e.entryId] = {
+            const normalizedEntry = {
                 entryId: e.entryId,
                 franchiseId: fr.id,
                 titles: e.titles || { english: e.title || 'Untitled', romanji: e.title || 'Untitled', japanese: '', alternatives: [] },
@@ -1236,7 +1373,14 @@ const WatchOrderDB = {
                 sourceUrl: e.sourceUrl || (e.externalIds?.mal ? `https://myanimelist.net/anime/${e.externalIds.mal}` : ''),
                 dataSource: e.dataSource || fr.dataSource || 'chiaki'
             };
+            this.MASTER_ENTRIES[e.entryId] = normalizedEntry;
+            frList.push(normalizedEntry);
+            this._indexSingleEntry(normalizedEntry);
         });
+
+        this._entriesByFranchise.set(fr.id, frList);
+        this._allFranchisesCache = null;
+        this._dbVersion++;
 
         const orders = fr.orders && typeof fr.orders === 'object' ? fr.orders : {};
         this.MASTER_WATCH_ORDERS[fr.id] = { ...(this.MASTER_WATCH_ORDERS[fr.id] || {}) };
@@ -1248,84 +1392,134 @@ const WatchOrderDB = {
         return this.MASTER_FRANCHISES[fr.id];
     },
 
-    async syncStatsFromServer() {
+    async syncStatsFromServer(force = false) {
         if (typeof fetch !== 'function') return null;
+        if (!force && this.serverStats && (Date.now() - this._statsFetchedAt < 30000)) {
+            return this.serverStats;
+        }
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
         try {
-            const res = await fetch('/api/master/stats', { cache: 'no-store' });
+            const res = await fetch('/api/master/stats', { cache: 'no-store', signal: ctrl?.signal });
             if (!res.ok) return null;
             this.serverStats = await res.json();
+            this._statsFetchedAt = Date.now();
             return this.serverStats;
         } catch {
             return null;
+        } finally {
+            if (timer) clearTimeout(timer);
         }
     },
 
-    async syncMatchedWithServer(userEntries = []) {
-        if (typeof fetch !== 'function' || this._serverSyncInFlight) return { matched: 0, connected: false };
+    async syncMatchedWithServer(userEntries = [], force = false) {
+        if (typeof fetch !== 'function') return { matched: 0, connected: false, changed: false };
+        const animeEntries = (Array.isArray(userEntries) ? userEntries : [])
+            .filter(e => (e.category || 'anime') === 'anime');
+        const items = animeEntries.map(e => ({
+            id: e.id,
+            malId: e.externalIds?.mal || (e.source?.provider === 'mal' ? e.source?.providerId : null),
+            anilistId: e.externalIds?.anilist || (e.source?.provider === 'anilist' ? e.source?.providerId : null),
+            kitsuId: e.externalIds?.kitsu || (e.source?.provider === 'kitsu' ? e.source?.providerId : null),
+            titles: [
+                e.titleEnglish,
+                e.titleRomanji,
+                e.titleJapanese,
+                e.title,
+                e.titles?.english,
+                e.titles?.romanji,
+                e.titles?.japanese,
+                ...(Array.isArray(e.titles?.alternatives) ? e.titles.alternatives : [])
+            ].filter(Boolean)
+        }));
+
+        // Skip redundant network round-trip if user anime signature didn't change
+        const sig = items.map(it => `${it.malId || ''}|${it.anilistId || ''}|${it.kitsuId || ''}|${it.titles[0] || ''}`).sort().join(';;');
+        const statsStale = !this.serverStats || (Date.now() - this._statsFetchedAt > 30000);
+        if (!force && sig === this._lastMatchSig && !statsStale) {
+            return { matched: 0, connected: true, changed: false };
+        }
+
+        // Cancel any previous superseded match request
+        if (this._matchAbortCtrl) {
+            try { this._matchAbortCtrl.abort(); } catch { /* ignore */ }
+        }
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        this._matchAbortCtrl = ctrl;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
+
         this._serverSyncInFlight = true;
         try {
-            const animeEntries = (Array.isArray(userEntries) ? userEntries : [])
-                .filter(e => (e.category || 'anime') === 'anime');
-            const items = animeEntries.map(e => ({
-                id: e.id,
-                malId: e.externalIds?.mal || (e.source?.provider === 'mal' ? e.source?.providerId : null),
-                anilistId: e.externalIds?.anilist || (e.source?.provider === 'anilist' ? e.source?.providerId : null),
-                kitsuId: e.externalIds?.kitsu || (e.source?.provider === 'kitsu' ? e.source?.providerId : null),
-                titles: [
-                    e.titleEnglish,
-                    e.titleRomanji,
-                    e.titleJapanese,
-                    e.title,
-                    e.titles?.english,
-                    e.titles?.romanji,
-                    e.titles?.japanese,
-                    ...(Array.isArray(e.titles?.alternatives) ? e.titles.alternatives : [])
-                ].filter(Boolean)
-            }));
+            const prevStatsCount = this.serverStats?.totalFranchises ?? -1;
+            const prevStatsEntries = this.serverStats?.totalEntries ?? -1;
+            const prevVersion = this._dbVersion;
 
             const [statsRes, matchRes] = await Promise.all([
-                fetch('/api/master/stats', { cache: 'no-store' }),
-                items.length > 0
+                statsStale || force ? fetch('/api/master/stats', { cache: 'no-store', signal: ctrl?.signal }) : Promise.resolve(null),
+                items.length > 0 && (force || sig !== this._lastMatchSig)
                     ? fetch('/api/master/match', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ items })
+                        body: JSON.stringify({ items }),
+                        signal: ctrl?.signal
                     })
                     : Promise.resolve(null)
             ]);
 
+            let statsChanged = false;
             if (statsRes && statsRes.ok) {
                 this.serverStats = await statsRes.json();
+                this._statsFetchedAt = Date.now();
+                statsChanged = this.serverStats.totalFranchises !== prevStatsCount || this.serverStats.totalEntries !== prevStatsEntries;
             }
 
             let matched = 0;
+            let registeredNew = false;
             if (matchRes && matchRes.ok) {
                 const data = await matchRes.json();
                 const list = Array.isArray(data?.matchedFranchises) ? data.matchedFranchises : [];
                 list.forEach(item => {
                     if (item?.franchise) {
-                        this.registerServerFranchise(item.franchise);
+                        const existing = this.MASTER_FRANCHISES[item.franchise.id];
+                        const existingLen = this._entriesByFranchise.get(item.franchise.id)?.length || 0;
+                        const newLen = Array.isArray(item.franchise.entries) ? item.franchise.entries.length : 0;
+                        if (!existing || existingLen !== newLen || existing.lastVerifiedDate !== item.franchise.lastVerifiedDate) {
+                            this.registerServerFranchise(item.franchise);
+                            registeredNew = true;
+                        }
                         matched++;
                     }
                 });
+                this._lastMatchSig = sig;
+            } else if (items.length === 0) {
+                this._lastMatchSig = '';
             }
-            return { matched, connected: !!(statsRes && statsRes.ok) };
-        } catch {
-            return { matched: 0, connected: false };
+
+            const changed = statsChanged || registeredNew || this._dbVersion !== prevVersion;
+            return { matched, connected: !!(statsRes ? statsRes.ok : this.serverStats), changed };
+        } catch (err) {
+            if (err && err.name === 'AbortError') return { matched: 0, connected: false, changed: false, aborted: true };
+            return { matched: 0, connected: false, changed: false };
         } finally {
+            if (timer) clearTimeout(timer);
+            if (this._matchAbortCtrl === ctrl) this._matchAbortCtrl = null;
             this._serverSyncInFlight = false;
         }
     },
 
     async fetchFranchiseDetail(franchiseId) {
         if (typeof fetch !== 'function' || !franchiseId) return null;
+        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+        const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
         try {
-            const res = await fetch(`/api/master/franchises/${encodeURIComponent(franchiseId)}`, { cache: 'no-store' });
+            const res = await fetch(`/api/master/franchises/${encodeURIComponent(franchiseId)}`, { cache: 'no-store', signal: ctrl?.signal });
             if (!res.ok) return null;
             const fr = await res.json();
             return this.registerServerFranchise(fr);
         } catch {
             return null;
+        } finally {
+            if (timer) clearTimeout(timer);
         }
     },
 

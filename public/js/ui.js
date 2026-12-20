@@ -16,14 +16,22 @@ const UIModule = {
             .replace(/'/g, '&#039;');
     },
 
+    _normCache: new Map(),
+
     normalizeTitle(str) {
         if (!str) return '';
-        return String(str)
+        const key = typeof str === 'string' ? str : String(str);
+        const cached = this._normCache.get(key);
+        if (cached !== undefined) return cached;
+        const normalized = key
             .toLowerCase()
             .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
             .replace(/[^\w\s]/gi, ' ')
             .replace(/\s+/g, ' ')
             .trim();
+        if (this._normCache.size >= 8000) this._normCache.clear();
+        this._normCache.set(key, normalized);
+        return normalized;
     },
 
     showToast(message, type = 'info') {

@@ -25,8 +25,15 @@ class AniTrackApp {
         this.sortBy = 'updated';
         this.watchOrderSortBy = 'updated';
         this.autoBackupConfig = null;
-        this.renderLimit = 30;
-        this.renderBatchSize = 30;
+        this.renderLimit = 24;
+        this.renderBatchSize = 24;
+        this.watchOrderRenderLimit = 24;
+        this.watchOrderBatchSize = 24;
+        this._searchDebounceTimer = null;
+        this._woSearchDebounceTimer = null;
+        this._importerLoadPromise = null;
+        this._actionLocks = new Set();
+        this._scrollPositions = { anime: 0, manga: 0, franchise: 0 };
 
         // Franchise active view ID
         this.activeFranchiseId = null;
@@ -77,8 +84,13 @@ class AniTrackApp {
     showConfirmDialog(title, message, onConfirm) { UIModule.showConfirmDialog(title, message, onConfirm); }
     getAdaptationBadgeInfo(status) { return UIModule.getAdaptationBadgeInfo(status); }
 
-    // Storage save delegation
-    saveEntriesToStorage() { StorageModule.saveEntries(this.entries); }
+    // Storage save delegation (invalidates O(1) franchise cache only when data actually mutates)
+    saveEntriesToStorage() {
+        if (window.FranchiseModule && typeof FranchiseModule.invalidateCache === 'function') {
+            FranchiseModule.invalidateCache();
+        }
+        StorageModule.saveEntries(this.entries);
+    }
     saveFranchisesToStorage() { StorageModule.saveFranchises(this.franchises); }
     saveHiddenFranchisesToStorage() { StorageModule.saveHiddenFranchises(this.hiddenFranchiseIds); }
     savePlatformsToStorage() { StorageModule.savePlatforms(this.platforms); }
@@ -122,7 +134,7 @@ class AniTrackApp {
     setupPWA() {
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./service-worker.js?v=7.0', { scope: './' })
+                navigator.serviceWorker.register('./service-worker.js?v=8.0', { scope: './' })
                     .then((reg) => {
                         if (reg && typeof reg.update === 'function') reg.update().catch(() => {});
                     })
@@ -620,7 +632,9 @@ class AniTrackApp {
 
         this.saveEntriesToStorage();
         this.syncCollectionUpdatesToFranchises(entry);
-        this.render();
+        // Update only stats + active grid (no full tab re-render churn)
+        this.renderStats();
+        this.renderGrid();
     }
 
     deleteEntry(id, e) {
@@ -651,8 +665,12 @@ class AniTrackApp {
     }
 
     setCategory(category) {
+        if (this.activeCategory && typeof window !== 'undefined' && typeof window.scrollY === 'number') {
+            this._scrollPositions[this.activeCategory] = window.scrollY;
+        }
         this.activeCategory = category;
         this.renderLimit = this.renderBatchSize;
+        this.watchOrderRenderLimit = this.watchOrderBatchSize;
         
         const standardFilters = document.getElementById('standard-filters-container');
         const franchiseAction = document.getElementById('franchise-action-container');
@@ -680,31 +698,49 @@ class AniTrackApp {
             this.toggleCategoryFormLabels();
         }
 
-        this.render();
+        // Only update tabs & active grid (skip recalculating stats when just switching tabs!)
+        this.renderTabs();
+        this.renderGrid();
+        if (typeof window !== 'undefined' && typeof window.scrollTo === 'function') {
+            const savedY = this._scrollPositions[category] || 0;
+            requestAnimationFrame(() => window.scrollTo({ top: savedY, behavior: 'auto' }));
+        }
     }
 
     setStatus(status) {
         this.activeStatus = status;
         this.renderLimit = this.renderBatchSize;
-        this.render();
+        this.renderTabs();
+        this.renderGrid();
     }
 
     handleSearch() {
-        this.searchQuery = document.getElementById('search-input').value.toLowerCase().trim();
+        const val = document.getElementById('search-input').value.toLowerCase().trim();
+        this.searchQuery = val;
         this.renderLimit = this.renderBatchSize;
-        this.renderGrid();
+        if (this._searchDebounceTimer) clearTimeout(this._searchDebounceTimer);
+        this._searchDebounceTimer = setTimeout(() => {
+            this.renderGrid();
+        }, 120);
     }
 
     handleWatchOrderSearch() {
-        this.watchOrderSearchQuery = document.getElementById('watch-order-search-input').value.trim();
+        const val = document.getElementById('watch-order-search-input').value.trim();
+        this.watchOrderSearchQuery = val;
+        this.watchOrderRenderLimit = this.watchOrderBatchSize;
         const clearBtn = document.getElementById('watch-order-search-clear');
         if (this.watchOrderSearchQuery) clearBtn.classList.remove('hidden');
         else clearBtn.classList.add('hidden');
-        this.renderGrid();
+        if (this._woSearchDebounceTimer) clearTimeout(this._woSearchDebounceTimer);
+        this._woSearchDebounceTimer = setTimeout(() => {
+            this.renderGrid();
+        }, 140);
     }
 
     clearWatchOrderSearch() {
         this.watchOrderSearchQuery = '';
+        this.watchOrderRenderLimit = this.watchOrderBatchSize;
+        if (this._woSearchDebounceTimer) clearTimeout(this._woSearchDebounceTimer);
         const woInput = document.getElementById('watch-order-search-input');
         if (woInput) woInput.value = '';
         document.getElementById('watch-order-search-clear')?.classList.add('hidden');
@@ -1881,7 +1917,11 @@ class AniTrackApp {
     }
 
     loadMoreEntries() {
-        this.renderLimit += this.renderBatchSize;
+        if (this.activeCategory === 'franchise') {
+            this.watchOrderRenderLimit += this.watchOrderBatchSize;
+        } else {
+            this.renderLimit += this.renderBatchSize;
+        }
         this.renderGrid();
     }
 
@@ -2033,13 +2073,18 @@ class AniTrackApp {
 
                 emptyState.classList.add('hidden');
                 emptyState.classList.remove('flex');
-                grid.innerHTML = filteredFrancs.map(({ item, matchedTitle, isHidden }) => {
+                const visibleFrancs = filteredFrancs.slice(0, this.watchOrderRenderLimit);
+                grid.innerHTML = visibleFrancs.map(({ item, matchedTitle, isHidden }) => {
                     if (item.sourceType === 'master') {
                         return FranchiseModule.createMasterFranchiseCardHTML(item, matchedTitle, isHidden);
                     }
                     return FranchiseModule.createFranchiseCardHTML(item.franc, matchedTitle, isHidden, this.entries);
                 }).join('');
-                loadMoreBtn.classList.add('hidden');
+                if (filteredFrancs.length > this.watchOrderRenderLimit) {
+                    loadMoreBtn.classList.remove('hidden');
+                } else {
+                    loadMoreBtn.classList.add('hidden');
+                }
                 return;
             }
         }
@@ -2794,7 +2839,12 @@ class AniTrackApp {
         this._serverMatchTimer = setTimeout(async () => {
             const prevActive = new Set(this._lastActiveMasterIds || []);
             const res = await WatchOrderDB.syncMatchedWithServer(this.entries);
-            if (!res.connected) return;
+            if (!res.connected || res.aborted) return;
+            // Skip DOM churn completely if server stats & matched franchises did not change!
+            if (!res.changed) return;
+            if (window.FranchiseModule && typeof FranchiseModule.invalidateCache === 'function') {
+                FranchiseModule.invalidateCache();
+            }
             const afterActive = FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs);
             const afterIds = new Set(afterActive.map(x => x.id));
             const added = afterActive.filter(x => !prevActive.has(x.id));
@@ -2804,8 +2854,9 @@ class AniTrackApp {
                 this.showToast(`Activated ${added.length} Watch Order franchises!`, 'success');
             }
             this._lastActiveMasterIds = afterIds;
-            this.render();
-        }, 180);
+            this.renderStats();
+            if (this.activeCategory === 'franchise') this.renderGrid();
+        }, 220);
     }
 
     addMasterEntryToLibrary(franchiseId, entryId) {
@@ -2886,25 +2937,46 @@ class AniTrackApp {
         return this.watchOrderPrefs[franchiseId];
     }
 
+    ensureImporterLoaded() {
+        if (window.ImporterUI) return Promise.resolve(window.ImporterUI);
+        if (this._importerLoadPromise) return this._importerLoadPromise;
+        this._importerLoadPromise = new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = 'js/importer-ui.js?v=8.0';
+            script.async = true;
+            script.onload = () => {
+                if (window.ImporterUI) resolve(window.ImporterUI);
+                else reject(new Error('Importer UI failed to initialize.'));
+            };
+            script.onerror = () => {
+                this._importerLoadPromise = null;
+                reject(new Error('Failed to load Master DB Importer script.'));
+            };
+            document.head.appendChild(script);
+        });
+        return this._importerLoadPromise;
+    }
+
     setFranchiseOrderType(franchiseId, orderType) {
         const prefs = this._ensureFranchisePrefs(franchiseId);
         prefs.selectedOrderType = orderType;
+        if (window.FranchiseModule?.invalidateCache) FranchiseModule.invalidateCache(franchiseId);
         StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
-        this.render();
+        this.renderGrid();
     }
 
     setMasterEntryFilter(franchiseId, filter) {
         const prefs = this._ensureFranchisePrefs(franchiseId);
         prefs.entryFilter = filter;
         StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
-        this.render();
+        this.renderGrid();
     }
 
     toggleMasterPrefFlag(franchiseId, flag, value) {
         const prefs = this._ensureFranchisePrefs(franchiseId);
         prefs[flag] = !!value;
         StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
-        this.render();
+        this.renderGrid();
     }
 
     moveMasterCustomOrder(franchiseId, entryId, direction) {
@@ -2918,17 +2990,19 @@ class AniTrackApp {
         [list[idx], list[target]] = [list[target], list[idx]];
         prefs.customOrder = list;
         prefs.selectedOrderType = 'custom';
+        if (window.FranchiseModule?.invalidateCache) FranchiseModule.invalidateCache(franchiseId);
         StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
-        this.render();
+        this.renderGrid();
     }
 
     resetMasterCustomOrder(franchiseId) {
         const prefs = this._ensureFranchisePrefs(franchiseId);
         delete prefs.customOrder;
         prefs.selectedOrderType = 'recommended';
+        if (window.FranchiseModule?.invalidateCache) FranchiseModule.invalidateCache(franchiseId);
         StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
         this.showToast('Reset to original Recommended Order', 'info');
-        this.render();
+        this.renderGrid();
     }
 
     openMasterDBModal(tab = 'browse') {
@@ -2936,8 +3010,20 @@ class AniTrackApp {
             ImporterUI.open(tab);
             return;
         }
-        this.renderMasterDBModal();
+        // Lazy-load admin/master browser script only when opened!
         this.openModal('master-db-modal');
+        const listEl = document.getElementById('master-db-franchise-list');
+        if (listEl) {
+            listEl.innerHTML = `<div class="p-8 text-center text-xs text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-2 text-cyber-cyan"></i>Loading Master DB &amp; Admin Importer...</div>`;
+        }
+        this.ensureImporterLoaded()
+            .then((ui) => ui.open(tab))
+            .catch((err) => {
+                if (listEl) {
+                    listEl.innerHTML = `<div class="p-6 text-center text-xs text-rose-300">${this.escapeHTML(err.message)} — showing local database.</div>`;
+                }
+                this.renderMasterDBModal();
+            });
     }
 
     renderMasterDBModal() {

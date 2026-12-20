@@ -160,8 +160,122 @@ const FranchiseModule = {
         };
     },
 
-    // Compute all 4 required progress metrics independently
-    computeMasterProgress(franchiseId, collectionEntries = [], userPrefs = {}) {
+    // =====================================================
+    // O(1) USER LIBRARY INDEX & FRANCHISE PROGRESS CACHE
+    // =====================================================
+    _userIndexCache: {
+        ref: null,
+        length: -1,
+        mutationStamp: -1,
+        index: null
+    },
+    _libraryMutationVersion: 0,
+    _progressCache: new Map(), // key: `${franchiseId}|${orderTypeKey}|${dbVer}|${libVer}` -> progress
+    _activeCacheKey: '',
+    _activeCacheList: null,
+
+    invalidateCache(franchiseId = null) {
+        this._libraryMutationVersion++;
+        this._activeCacheKey = '';
+        this._activeCacheList = null;
+        if (franchiseId) {
+            for (const k of this._progressCache.keys()) {
+                if (k.startsWith(franchiseId + '|')) this._progressCache.delete(k);
+            }
+        } else {
+            this._progressCache.clear();
+        }
+    },
+
+    _buildUserIndex(collectionEntries = []) {
+        const len = Array.isArray(collectionEntries) ? collectionEntries.length : 0;
+        const c = this._userIndexCache;
+        if (
+            c.index &&
+            c.ref === collectionEntries &&
+            c.length === len &&
+            c.mutationStamp === this._libraryMutationVersion
+        ) {
+            return c.index;
+        }
+
+        const byId = new Map();
+        const byMal = new Map();
+        const byAnilist = new Map();
+        const byKitsu = new Map();
+        const byTitle = new Map();
+
+        for (let i = 0; i < len; i++) {
+            const item = collectionEntries[i];
+            if (!item) continue;
+            if (item.id) byId.set(item.id, item);
+            if ((item.category || 'anime') !== 'anime') continue;
+
+            const mal = item.externalIds?.mal ? String(item.externalIds.mal) : (item.source?.provider === 'mal' && item.source?.providerId ? String(item.source.providerId) : null);
+            const ani = item.externalIds?.anilist ? String(item.externalIds.anilist) : (item.source?.provider === 'anilist' && item.source?.providerId ? String(item.source.providerId) : null);
+            const kit = item.externalIds?.kitsu ? String(item.externalIds.kitsu) : (item.source?.provider === 'kitsu' && item.source?.providerId ? String(item.source.providerId) : null);
+            if (mal && !byMal.has(mal)) byMal.set(mal, item);
+            if (ani && !byAnilist.has(ani)) byAnilist.set(ani, item);
+            if (kit && !byKitsu.has(kit)) byKitsu.set(kit, item);
+
+            const tSet = this.getEntryTitleSet(item);
+            for (const t of tSet) {
+                if (!byTitle.has(t)) byTitle.set(t, item);
+            }
+        }
+
+        const index = { byId, byMal, byAnilist, byKitsu, byTitle };
+        this._userIndexCache = {
+            ref: collectionEntries,
+            length: len,
+            mutationStamp: this._libraryMutationVersion,
+            index
+        };
+        return index;
+    },
+
+    matchEntryWithIndex(masterOrLegacyEntry, userIndex) {
+        if (!masterOrLegacyEntry || !userIndex) return null;
+        const cid = masterOrLegacyEntry.collectionId || masterOrLegacyEntry.linkedCollectionId;
+        if (cid) {
+            const byId = userIndex.byId.get(cid);
+            if (byId) return byId;
+        }
+        const mal = masterOrLegacyEntry.externalIds?.mal ? String(masterOrLegacyEntry.externalIds.mal) : (masterOrLegacyEntry.source?.provider === 'mal' && masterOrLegacyEntry.source?.providerId ? String(masterOrLegacyEntry.source.providerId) : null);
+        if (mal) {
+            const hit = userIndex.byMal.get(mal);
+            if (hit) return hit;
+        }
+        const ani = masterOrLegacyEntry.externalIds?.anilist ? String(masterOrLegacyEntry.externalIds.anilist) : (masterOrLegacyEntry.source?.provider === 'anilist' && masterOrLegacyEntry.source?.providerId ? String(masterOrLegacyEntry.source.providerId) : null);
+        if (ani) {
+            const hit = userIndex.byAnilist.get(ani);
+            if (hit) return hit;
+        }
+        const kit = masterOrLegacyEntry.externalIds?.kitsu ? String(masterOrLegacyEntry.externalIds.kitsu) : (masterOrLegacyEntry.source?.provider === 'kitsu' && masterOrLegacyEntry.source?.providerId ? String(masterOrLegacyEntry.source.providerId) : null);
+        if (kit) {
+            const hit = userIndex.byKitsu.get(kit);
+            if (hit) return hit;
+        }
+        const titles = this.getEntryTitleSet(masterOrLegacyEntry);
+        for (const t of titles) {
+            const hit = userIndex.byTitle.get(t);
+            if (hit) return hit;
+        }
+        return null;
+    },
+
+    // Compute all 4 required progress metrics independently using O(1) indexed lookups + caching
+    computeMasterProgress(franchiseId, collectionEntries = [], userPrefs = {}, prebuiltIndex = null) {
+        const dbVer = window.WatchOrderDB?.getVersion ? WatchOrderDB.getVersion() : 0;
+        const frPrefs = userPrefs[franchiseId] || {};
+        const orderKey = `${frPrefs.selectedOrderType || 'recommended'}:${Array.isArray(frPrefs.customOrder) ? frPrefs.customOrder.length : 0}`;
+        const cacheKey = `${franchiseId}|${orderKey}|${dbVer}|${this._libraryMutationVersion}|${Array.isArray(collectionEntries) ? collectionEntries.length : 0}`;
+
+        if (!prebuiltIndex && this._progressCache.has(cacheKey)) {
+            return this._progressCache.get(cacheKey);
+        }
+
+        const userIndex = prebuiltIndex || this._buildUserIndex(collectionEntries);
         const allEntries = window.WatchOrderDB ? WatchOrderDB.getAllEntriesForFranchise(franchiseId) : [];
         const resolved = this.getResolvedMasterEntries(franchiseId, userPrefs);
         const activeEntries = resolved.entries;
@@ -174,20 +288,24 @@ const FranchiseModule = {
         let essentialCompleted = 0;
         let firstCover = '';
 
-        // Check match across ALL entries of the franchise (so franchise stays active even if user switches order type!)
-        allEntries.forEach(e => {
-            const rec = this.matchEntryToCollection(e, collectionEntries);
+        // Single pass matching across allEntries using O(1) Map lookup
+        const matchCache = new Map();
+        for (let i = 0; i < allEntries.length; i++) {
+            const e = allEntries[i];
+            const rec = this.matchEntryWithIndex(e, userIndex);
             if (rec) {
+                matchCache.set(e.entryId, rec);
                 allSavedCount++;
                 if (!firstCover && rec.coverUrl) firstCover = rec.coverUrl;
                 if (rec.status === 'completed') allCompletedCount++;
             }
-        });
+        }
 
-        activeEntries.forEach(e => {
-            const rec = this.matchEntryToCollection(e, collectionEntries);
+        for (let i = 0; i < activeEntries.length; i++) {
+            const e = activeEntries[i];
             const isEssential = e.role === 'essential';
             if (isEssential) essentialTotal++;
+            const rec = matchCache.has(e.entryId) ? matchCache.get(e.entryId) : this.matchEntryWithIndex(e, userIndex);
             if (rec) {
                 savedInOrder++;
                 if (rec.status === 'completed') {
@@ -195,12 +313,12 @@ const FranchiseModule = {
                     if (isEssential) essentialCompleted++;
                 }
             }
-        });
+        }
 
         const totalInOrder = activeEntries.length;
         const missingInOrder = Math.max(0, totalInOrder - savedInOrder);
 
-        return {
+        const result = {
             totalEntries: totalInOrder,
             allEntriesCount: allEntries.length,
             savedEntries: savedInOrder,
@@ -217,24 +335,46 @@ const FranchiseModule = {
             firstCover,
             orderType: resolved.orderType
         };
+
+        if (this._progressCache.size > 4000) this._progressCache.clear();
+        this._progressCache.set(cacheKey, result);
+        return result;
     },
 
-    // Determine which master franchises are automatically active based on user's anime library
+    // Determine which master franchises are automatically active using reverse index (~O(U) instead of O(F*E*U)!)
     getActiveMasterFranchises(collectionEntries = [], userPrefs = {}) {
-        if (!window.WatchOrderDB) return [];
-        return WatchOrderDB.getAllFranchises()
-            .map(fr => {
-                const progress = this.computeMasterProgress(fr.id, collectionEntries, userPrefs);
-                return {
+        if (!window.WatchOrderDB || !Array.isArray(collectionEntries) || collectionEntries.length === 0) return [];
+        const dbVer = WatchOrderDB.getVersion ? WatchOrderDB.getVersion() : 0;
+        const activeKey = `${dbVer}|${this._libraryMutationVersion}|${collectionEntries.length}`;
+        if (this._activeCacheList && this._activeCacheKey === activeKey) {
+            return this._activeCacheList;
+        }
+
+        const userIndex = this._buildUserIndex(collectionEntries);
+        const candidateIds = WatchOrderDB.findCandidateFranchiseIds
+            ? WatchOrderDB.findCandidateFranchiseIds(collectionEntries)
+            : new Set(WatchOrderDB.getAllFranchises().map(f => f.id));
+
+        const results = [];
+        for (const frId of candidateIds) {
+            const fr = WatchOrderDB.getFranchiseById(frId);
+            if (!fr) continue;
+            const progress = this.computeMasterProgress(fr.id, collectionEntries, userPrefs, userIndex);
+            if (progress.allSavedCount > 0) {
+                results.push({
                     sourceType: 'master',
                     id: fr.id,
                     franchise: fr,
                     progress,
-                    isActive: progress.allSavedCount > 0,
+                    isActive: true,
                     coverUrl: progress.firstCover || fr.coverUrl || fr.fallbackCover
-                };
-            })
-            .filter(item => item.isActive);
+                });
+            }
+        }
+
+        this._activeCacheKey = activeKey;
+        this._activeCacheList = results;
+        return results;
     },
 
     // Find which master franchise matches a legacy custom franchise (for Compare w/ Master)
@@ -317,7 +457,7 @@ const FranchiseModule = {
         return `
             <div class="group glass-card rounded-xl sm:rounded-2xl overflow-hidden flex flex-col justify-between transition-all duration-300 hover:-translate-y-1 hover:shadow-xl relative border border-slate-800/90 cursor-pointer h-full" onclick="app.openFranchiseDetail('${UIModule.escapeHTML(fr.id)}')">
                 <div class="relative aspect-[2/3] overflow-hidden bg-slate-900">
-                    <img src="${UIModule.escapeHTML(coverSrc)}" alt="${UIModule.escapeHTML(fr.name)}" loading="lazy" onerror="this.onerror=null;this.src='${fallbackSrc}';" class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105">
+                    <img src="${UIModule.escapeHTML(coverSrc)}" alt="${UIModule.escapeHTML(fr.name)}" width="240" height="360" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${fallbackSrc}';" class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105">
                     <div class="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/30 to-transparent opacity-95"></div>
 
                     <div class="absolute top-2 left-2 z-20 flex flex-wrap items-center gap-1">
@@ -500,9 +640,10 @@ const FranchiseModule = {
             </a>
         `).join('');
 
-        // Filter entries for display while keeping true sequence numbering
+        // Filter entries for display while keeping true sequence numbering (O(1) indexed lookup)
+        const userIndex = this._buildUserIndex(collectionEntries);
         const visibleRows = resolved.entries
-            .map((entry, idx) => ({ entry, idx, linkedRec: this.matchEntryToCollection(entry, collectionEntries) }))
+            .map((entry, idx) => ({ entry, idx, linkedRec: this.matchEntryWithIndex(entry, userIndex) }))
             .filter(({ entry, linkedRec }) => {
                 if (hideOptional && (entry.role === 'optional' || entry.role === 'side_story')) return false;
                 if (hideRecaps && entry.role === 'recap') return false;
@@ -533,7 +674,7 @@ const FranchiseModule = {
                     <div class="glass-card bg-slate-900/90 rounded-2xl p-3 sm:p-4 flex-1 min-w-0 border ${linkedRec ? (linkedRec.status === 'completed' ? 'border-emerald-500/30' : 'border-cyber-cyan/30') : 'border-slate-800'} flex flex-col md:flex-row md:items-center justify-between gap-3">
                         <div class="flex items-start gap-2.5 sm:gap-3.5 min-w-0 flex-1">
                             <span class="sm:hidden w-7 h-7 rounded-lg bg-slate-950 border border-slate-800 text-[11px] font-black text-cyber-cyan flex items-center justify-center shrink-0 mt-0.5">${idx + 1}</span>
-                            <img src="${UIModule.escapeHTML(posterSrc)}" onerror="this.onerror=null;this.src='${UIModule.escapeHTML(fr.fallbackCover || UIModule.SVG_POSTER_FALLBACK)}';" class="w-12 h-16 sm:w-14 sm:h-20 object-cover rounded-xl bg-slate-950 border border-slate-800 shrink-0">
+                            <img src="${UIModule.escapeHTML(posterSrc)}" alt="${UIModule.escapeHTML(displayTitle)}" width="56" height="80" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${UIModule.escapeHTML(fr.fallbackCover || UIModule.SVG_POSTER_FALLBACK)}';" class="w-12 h-16 sm:w-14 sm:h-20 object-cover rounded-xl bg-slate-950 border border-slate-800 shrink-0">
                             <div class="min-w-0 flex-1 space-y-1">
                                 <div class="flex flex-wrap items-center gap-1.5">
                                     <h4 class="text-xs sm:text-sm font-bold text-white leading-tight break-words">${UIModule.escapeHTML(displayTitle)}</h4>
@@ -695,13 +836,14 @@ const FranchiseModule = {
         const adaptInfo = UIModule.getAdaptationBadgeInfo(franc.adaptationStatus);
         const matchingMaster = this.findMatchingMasterFranchise(franc);
 
+        const legacyUserIndex = this._buildUserIndex(entries);
         const renderEntryRow = (entry, idx) => {
-            const linkedRec = this.matchEntryToCollection(entry, entries);
+            const linkedRec = this.matchEntryWithIndex(entry, legacyUserIndex);
             return `
                 <div data-franchise-entry-id="${UIModule.escapeHTML(entry.id)}" draggable="true" ondragstart="app.startFranchiseEntryDrag(event, '${franc.id}', '${entry.id}')" ondragend="this.classList.remove('opacity-50')" ondragover="app.allowFranchiseEntryDrop(event)" ondrop="app.dropFranchiseEntry(event, '${franc.id}', '${entry.id}')" class="franchise-entry-row glass-card bg-slate-900/90 rounded-2xl p-3 sm:p-4 flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3 sm:gap-4 border border-slate-800 w-full min-w-0">
                     <div class="flex items-start sm:items-center gap-2.5 sm:gap-4 min-w-0 w-full md:w-auto flex-1">
                         <div class="flex flex-col items-center justify-center bg-slate-950 w-7 h-12 sm:w-8 sm:h-14 rounded-xl border border-slate-800 text-xs font-black text-brand-400 shrink-0">#${idx + 1}</div>
-                        <img src="${UIModule.escapeHTML(linkedRec?.coverUrl || entry.coverUrl || UIModule.SVG_POSTER_FALLBACK)}" onerror="this.src='${UIModule.SVG_POSTER_FALLBACK}';" class="w-12 h-16 sm:w-14 sm:h-20 object-cover rounded-xl bg-slate-950 border border-slate-800 shrink-0">
+                        <img src="${UIModule.escapeHTML(linkedRec?.coverUrl || entry.coverUrl || UIModule.SVG_POSTER_FALLBACK)}" alt="${UIModule.escapeHTML(entry.titleEnglish || entry.title || '')}" width="56" height="80" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${UIModule.SVG_POSTER_FALLBACK}';" class="w-12 h-16 sm:w-14 sm:h-20 object-cover rounded-xl bg-slate-950 border border-slate-800 shrink-0">
                         <div class="min-w-0 flex-1 space-y-1">
                             <h4 class="text-xs sm:text-sm font-bold text-white line-clamp-2 leading-tight break-words">${UIModule.escapeHTML(this.getWatchOrderDisplayTitle(entry, linkedRec, watchOrderTitleDisplayMode))}</h4>
                             <div class="flex flex-wrap items-center gap-1.5 text-[10px] sm:text-xs text-slate-400">

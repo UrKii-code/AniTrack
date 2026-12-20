@@ -63,7 +63,7 @@ const CollectionModule = {
             <div id="anime-card-${item.id}" tabindex="0" class="anime-card-item group glass-card rounded-xl sm:rounded-2xl overflow-hidden flex flex-col justify-between transition-all duration-300 hover:-translate-y-1 hover:shadow-xl relative border border-slate-800/85 focus:outline-none focus:ring-2 focus:ring-brand-500 h-full">
                 
                 <div class="anime-poster-wrapper relative aspect-[2/3] overflow-hidden bg-slate-900 cursor-pointer" onclick="app.handlePosterTap('${item.id}', event)">
-                    <img src="${UIModule.escapeHTML(cover)}" alt="${UIModule.escapeHTML(displayTitle)}" loading="lazy" onerror="this.onerror=null;this.src='${UIModule.SVG_POSTER_FALLBACK}';" class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105">
+                    <img src="${UIModule.escapeHTML(cover)}" alt="${UIModule.escapeHTML(displayTitle)}" width="240" height="360" loading="lazy" decoding="async" onerror="this.onerror=null;this.src='${UIModule.SVG_POSTER_FALLBACK}';" class="w-full h-full object-cover transition-transform duration-500 group-hover:scale-105">
                     <div class="absolute inset-0 bg-gradient-to-t from-slate-950 via-slate-950/20 to-transparent opacity-80 pointer-events-none"></div>
                     
                     <div class="absolute top-2 left-2 flex flex-col items-start gap-1.5 z-30">
@@ -132,7 +132,7 @@ const CollectionModule = {
                                 <button onclick="app.togglePlatformMenu('${item.id}', event)" aria-label="Select custom streaming platform" class="platform-dropdown-btn absolute -top-1.5 -right-1.5 w-6 h-6 rounded-full bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 flex items-center justify-center text-[10px] shadow active:scale-90">
                                     <i class="fa-solid fa-chevron-down"></i>
                                 </button>
-                                <div id="platform-menu-${item.id}" class="platform-dropdown-menu hidden absolute left-0 bottom-full mb-1.5 w-44 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl p-1 z-30 text-left">
+                                <div id="platform-menu-${item.id}" class="platform-dropdown-menu hidden absolute left-0 bottom-full mb-1.5 w-44 bg-slate-900 border border-slate-800 rounded-xl shadow-2xl p-1 z-50 text-left">
                                     <div class="px-2 py-1 text-[9px] font-bold uppercase tracking-wider text-slate-500 border-b border-slate-800/80">
                                         Select Platform
                                     </div>

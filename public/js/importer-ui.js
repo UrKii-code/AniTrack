@@ -27,6 +27,54 @@ const ImporterUI = {
     dashboard: null,
     pollTimer: null,
     serverStats: null,
+    _busyActions: new Set(),
+    _browseAbort: null,
+    _fetchTimeoutMs: 15000,
+
+    async fetchWithTimeout(url, options = {}, timeoutMs = null) {
+        const ms = timeoutMs || this._fetchTimeoutMs;
+        const ownController = new AbortController();
+        const externalSignal = options.signal || null;
+        let timedOut = false;
+
+        const onExternalAbort = () => ownController.abort();
+        if (externalSignal) {
+            if (externalSignal.aborted) {
+                ownController.abort();
+            } else {
+                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+            }
+        }
+
+        const timer = setTimeout(() => {
+            timedOut = true;
+            ownController.abort();
+        }, ms);
+
+        try {
+            return await fetch(url, { ...options, signal: ownController.signal });
+        } catch (err) {
+            if (timedOut) {
+                throw new Error('Request timed out. Please try again.');
+            }
+            throw err;
+        } finally {
+            clearTimeout(timer);
+            if (externalSignal) {
+                externalSignal.removeEventListener('abort', onExternalAbort);
+            }
+        }
+    },
+
+    async runGuarded(key, fn) {
+        if (this._busyActions.has(key)) return;
+        this._busyActions.add(key);
+        try {
+            return await fn();
+        } finally {
+            this._busyActions.delete(key);
+        }
+    },
 
     esc(str) {
         if (window.UIModule && typeof UIModule.escapeHTML === 'function') {
@@ -124,6 +172,12 @@ const ImporterUI = {
     },
 
     async fetchBrowsePage(page = 1) {
+        if (this._browseAbort) {
+            try { this._browseAbort.abort(); } catch { /* ignore */ }
+        }
+        const controller = new AbortController();
+        this._browseAbort = controller;
+
         this.browseState.page = Math.max(1, page);
         this.browseState.loading = true;
         const listEl = document.getElementById('master-db-franchise-list');
@@ -140,9 +194,10 @@ const ImporterUI = {
                 verification: this.browseState.verification
             });
             const [statsRes, listRes] = await Promise.all([
-                fetch('/api/master/stats', { cache: 'no-store' }),
-                fetch(`/api/master/franchises?${params.toString()}`, { cache: 'no-store' })
+                this.fetchWithTimeout('/api/master/stats', { cache: 'no-store', signal: controller.signal }, 10000),
+                this.fetchWithTimeout(`/api/master/franchises?${params.toString()}`, { cache: 'no-store', signal: controller.signal }, 12000)
             ]);
+            if (controller.signal.aborted) return;
             if (statsRes.ok) {
                 this.serverStats = await statsRes.json();
                 if (window.WatchOrderDB) WatchOrderDB.serverStats = this.serverStats;
@@ -150,12 +205,16 @@ const ImporterUI = {
             }
             if (!listRes.ok) throw new Error('Server master DB unavailable.');
             const data = await listRes.json();
+            if (controller.signal.aborted) return;
             this.browseState.page = data.page;
             this.browseState.total = data.total;
             this.browseState.totalPages = data.totalPages;
             this.browseState.items = Array.isArray(data.items) ? data.items : [];
             this.renderBrowseList();
-        } catch {
+        } catch (err) {
+            if (controller.signal.aborted || (err && err.name === 'AbortError' && this._browseAbort !== controller)) {
+                return;
+            }
             // Offline fallback to curated local baseline
             if (window.WatchOrderDB) {
                 const local = WatchOrderDB.getAllFranchises();
@@ -179,7 +238,10 @@ const ImporterUI = {
                 this.renderBrowseList(true);
             }
         } finally {
-            this.browseState.loading = false;
+            if (this._browseAbort === controller) {
+                this._browseAbort = null;
+                this.browseState.loading = false;
+            }
         }
     },
 
@@ -283,10 +345,10 @@ const ImporterUI = {
     // =====================================================
     async checkAuthStatus() {
         try {
-            const res = await fetch('/api/admin/auth/status', {
+            const res = await this.fetchWithTimeout('/api/admin/auth/status', {
                 headers: this.authHeaders(),
                 cache: 'no-store'
-            });
+            }, 8000);
             if (res.ok) {
                 this.authStatus = await res.json();
             }
@@ -298,62 +360,76 @@ const ImporterUI = {
 
     async submitBootstrap(e) {
         e.preventDefault();
-        const pwInput = document.getElementById('admin-bootstrap-pw');
-        const password = pwInput ? pwInput.value : '';
-        try {
-            const res = await fetch('/api/admin/auth/bootstrap', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password })
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Setup failed.');
-            this.adminToken = data.token;
-            this.authStatus = { configured: true, mode: 'claimed', authenticated: true };
-            if (pwInput) pwInput.value = '';
-            this.toast('Admin password configured & signed in!', 'success');
-            await this.fetchAdminDashboard();
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('auth-bootstrap', async () => {
+            const pwInput = document.getElementById('admin-bootstrap-pw');
+            const submitBtn = e.target?.querySelector?.('button[type="submit"]');
+            const password = pwInput ? pwInput.value : '';
+            if (submitBtn) submitBtn.disabled = true;
+            try {
+                const res = await this.fetchWithTimeout('/api/admin/auth/bootstrap', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Setup failed.');
+                this.adminToken = data.token;
+                this.authStatus = { configured: true, mode: 'claimed', authenticated: true };
+                if (pwInput) pwInput.value = '';
+                this.toast('Admin password configured & signed in!', 'success');
+                await this.fetchAdminDashboard();
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        });
     },
 
     async submitLogin(e) {
         e.preventDefault();
-        const pwInput = document.getElementById('admin-login-pw');
-        const password = pwInput ? pwInput.value : '';
-        try {
-            const res = await fetch('/api/admin/auth/login', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ password })
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Invalid password.');
-            this.adminToken = data.token;
-            this.authStatus.authenticated = true;
-            if (pwInput) pwInput.value = '';
-            this.toast('Signed in as Admin', 'success');
-            await this.fetchAdminDashboard();
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('auth-login', async () => {
+            const pwInput = document.getElementById('admin-login-pw');
+            const submitBtn = e.target?.querySelector?.('button[type="submit"]');
+            const password = pwInput ? pwInput.value : '';
+            if (submitBtn) submitBtn.disabled = true;
+            try {
+                const res = await this.fetchWithTimeout('/api/admin/auth/login', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Invalid password.');
+                this.adminToken = data.token;
+                this.authStatus.authenticated = true;
+                if (pwInput) pwInput.value = '';
+                this.toast('Signed in as Admin', 'success');
+                await this.fetchAdminDashboard();
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            } finally {
+                if (submitBtn) submitBtn.disabled = false;
+            }
+        });
     },
 
     async logout() {
-        this.stopPolling();
-        try {
-            await fetch('/api/admin/auth/logout', {
-                method: 'POST',
-                headers: this.authHeaders()
-            });
-        } catch {
-            // ignore
-        }
-        this.adminToken = null;
-        this.dashboard = null;
-        await this.checkAuthStatus();
-        this.toast('Signed out of Admin Importer', 'info');
+        return this.runGuarded('auth-logout', async () => {
+            this.stopPolling();
+            try {
+                await this.fetchWithTimeout('/api/admin/auth/logout', {
+                    method: 'POST',
+                    headers: this.authHeaders()
+                }, 8000);
+            } catch {
+                // ignore
+            }
+            this.adminToken = null;
+            this.dashboard = null;
+            await this.checkAuthStatus();
+            this.toast('Signed out of Admin Importer', 'info');
+        });
     },
 
     // =====================================================
@@ -362,10 +438,10 @@ const ImporterUI = {
     async fetchAdminDashboard() {
         if (!this.authStatus.authenticated) return;
         try {
-            const res = await fetch('/api/admin/import/status', {
+            const res = await this.fetchWithTimeout('/api/admin/import/status', {
                 headers: this.authHeaders(),
                 cache: 'no-store'
-            });
+            }, 10000);
             if (res.status === 401) {
                 this.adminToken = null;
                 this.authStatus.authenticated = false;
@@ -404,12 +480,12 @@ const ImporterUI = {
         }
     },
 
-    async adminPost(path, body = {}) {
-        const res = await fetch(path, {
+    async adminPost(path, body = {}, timeoutMs = 20000) {
+        const res = await this.fetchWithTimeout(path, {
             method: 'POST',
             headers: this.authHeaders({ 'Content-Type': 'application/json' }),
             body: JSON.stringify(body)
-        });
+        }, timeoutMs);
         const data = await res.json().catch(() => ({}));
         if (res.status === 401) {
             this.adminToken = null;
@@ -453,180 +529,202 @@ const ImporterUI = {
     },
 
     async discoverCategories() {
-        try {
-            await this.saveImporterConfig();
-            this.toast('Discovering all Chiaki franchise pages...', 'info');
-            if (this.dashboard) {
-                this.dashboard.status = 'discovering';
-                this.renderAdminPanel();
-                this.syncPolling();
+        return this.runGuarded('discover', async () => {
+            try {
+                await this.saveImporterConfig();
+                this.toast('Discovering all Chiaki franchise pages...', 'info');
+                if (this.dashboard) {
+                    this.dashboard.status = 'discovering';
+                    this.renderAdminPanel();
+                    this.syncPolling();
+                }
+                const data = await this.adminPost('/api/admin/import/discover', { bypassCache: false }, 60000);
+                this.toast(`Discovered ${data.summary?.discovered || 0} unique franchises across ${data.summary?.pagesScanned || 0} pages!`, 'success');
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+                this.fetchAdminDashboard();
             }
-            const data = await this.adminPost('/api/admin/import/discover', { bypassCache: false });
-            this.toast(`Discovered ${data.summary?.discovered || 0} unique franchises across ${data.summary?.pagesScanned || 0} pages!`, 'success');
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-            this.fetchAdminDashboard();
-        }
+        });
     },
 
     async startImportAll() {
-        try {
-            await this.saveImporterConfig();
-            const upd = Boolean(document.getElementById('imp-update-existing')?.checked);
-            await this.adminPost('/api/admin/import/start', { autoDiscoverIfEmpty: true, updateExisting: upd });
-            this.toast('Bulk Chiaki import started in background.', 'success');
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('start-import', async () => {
+            try {
+                await this.saveImporterConfig();
+                const upd = Boolean(document.getElementById('imp-update-existing')?.checked);
+                await this.adminPost('/api/admin/import/start', { autoDiscoverIfEmpty: true, updateExisting: upd });
+                this.toast('Bulk Chiaki import started in background.', 'success');
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     async pauseImport() {
-        try {
-            await this.adminPost('/api/admin/import/pause');
-            this.toast('Pause requested — finishing current franchise safely.', 'info');
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('pause-import', async () => {
+            try {
+                await this.adminPost('/api/admin/import/pause');
+                this.toast('Pause requested — finishing current franchise safely.', 'info');
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     async resumeImport() {
-        try {
-            await this.adminPost('/api/admin/import/resume');
-            this.toast('Resumed bulk import queue.', 'success');
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('resume-import', async () => {
+            try {
+                await this.adminPost('/api/admin/import/resume');
+                this.toast('Resumed bulk import queue.', 'success');
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     async retryFailed() {
-        try {
-            await this.adminPost('/api/admin/import/retry-failed');
-            this.toast('Re-queued failed franchises.', 'info');
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('retry-failed', async () => {
+            try {
+                await this.adminPost('/api/admin/import/retry-failed');
+                this.toast('Re-queued failed franchises.', 'info');
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     async importSelectedGroups() {
-        const input = document.getElementById('imp-selected-groups');
-        const raw = input ? input.value : '';
-        const ids = raw.split(/[\s,;]+/).map(s => s.replace(/[^\d]/g, '')).filter(Boolean);
-        if (!ids.length) {
-            this.toast('Enter one or more Chiaki group IDs (comma-separated).', 'error');
-            return;
-        }
-        try {
-            await this.adminPost('/api/admin/import/start', { groupIds: ids, updateExisting: true });
-            if (input) input.value = '';
-            this.toast(`Queued ${ids.length} Chiaki franchise group(s).`, 'success');
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('import-groups', async () => {
+            const input = document.getElementById('imp-selected-groups');
+            const raw = input ? input.value : '';
+            const ids = raw.split(/[\s,;]+/).map(s => s.replace(/[^\d]/g, '')).filter(Boolean);
+            if (!ids.length) {
+                this.toast('Enter one or more Chiaki group IDs (comma-separated).', 'error');
+                return;
+            }
+            try {
+                await this.adminPost('/api/admin/import/start', { groupIds: ids, updateExisting: true });
+                if (input) input.value = '';
+                this.toast(`Queued ${ids.length} Chiaki franchise group(s).`, 'success');
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     async importByMalId() {
-        const input = document.getElementById('imp-mal-id');
-        const malId = (input ? input.value : '').replace(/[^\d]/g, '');
-        if (!malId) {
-            this.toast('Enter a valid MyAnimeList anime ID.', 'error');
-            return;
-        }
-        try {
-            this.toast(`Looking up MAL #${malId} on Chiaki...`, 'info');
-            const data = await this.adminPost('/api/admin/import/by-mal', { malId });
-            if (input) input.value = '';
-            this.toast(`Imported "${this.esc(data.franchise?.name || '')}" (${data.franchise?.entries?.length || 0} entries)!`, 'success');
-            if (window.app && window.WatchOrderDB) {
-                await WatchOrderDB.syncMatchedWithServer(app.entries);
-                app.render();
+        return this.runGuarded('import-mal', async () => {
+            const input = document.getElementById('imp-mal-id');
+            const malId = (input ? input.value : '').replace(/[^\d]/g, '');
+            if (!malId) {
+                this.toast('Enter a valid MyAnimeList anime ID.', 'error');
+                return;
             }
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+            try {
+                this.toast(`Looking up MAL #${malId} on Chiaki...`, 'info');
+                const data = await this.adminPost('/api/admin/import/by-mal', { malId }, 30000);
+                if (input) input.value = '';
+                this.toast(`Imported "${this.esc(data.franchise?.name || '')}" (${data.franchise?.entries?.length || 0} entries)!`, 'success');
+                if (window.app && window.WatchOrderDB) {
+                    await WatchOrderDB.syncMatchedWithServer(app.entries);
+                    app.render();
+                }
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     async uploadJSONFile(e) {
         const file = e.target.files?.[0];
         if (!file) return;
         const upd = Boolean(document.getElementById('imp-update-existing')?.checked ?? true);
-        try {
-            const text = await file.text();
-            const payload = JSON.parse(text);
-            const data = await this.adminPost('/api/admin/db/import-json', { payload, updateExisting: upd });
-            const s = data.summary;
-            this.toast(`JSON imported: +${s.franchisesAdded} franchises, ${s.franchisesUpdated} updated, +${s.entriesAdded} entries (${s.duplicatesSkipped} duplicates skipped).`, 'success');
-            await this.fetchAdminDashboard();
-            if (window.app && window.WatchOrderDB) {
-                await WatchOrderDB.syncMatchedWithServer(app.entries);
-                app.render();
+        return this.runGuarded('upload-json', async () => {
+            try {
+                const text = await file.text();
+                const payload = JSON.parse(text);
+                const data = await this.adminPost('/api/admin/db/import-json', { payload, updateExisting: upd }, 30000);
+                const s = data.summary;
+                this.toast(`JSON imported: +${s.franchisesAdded} franchises, ${s.franchisesUpdated} updated, +${s.entriesAdded} entries (${s.duplicatesSkipped} duplicates skipped).`, 'success');
+                await this.fetchAdminDashboard();
+                if (window.app && window.WatchOrderDB) {
+                    await WatchOrderDB.syncMatchedWithServer(app.entries);
+                    app.render();
+                }
+            } catch (err) {
+                this.toast(`JSON import failed: ${this.esc(err.message)}`, 'error');
+            } finally {
+                e.target.value = '';
             }
-        } catch (err) {
-            this.toast(`JSON import failed: ${this.esc(err.message)}`, 'error');
-        } finally {
-            e.target.value = '';
-        }
+        });
     },
 
     async uploadCSVFile(e) {
         const file = e.target.files?.[0];
         if (!file) return;
         const upd = Boolean(document.getElementById('imp-update-existing')?.checked ?? true);
-        try {
-            const csvText = await file.text();
-            const res = await fetch(`/api/admin/db/import-csv?updateExisting=${upd}`, {
-                method: 'POST',
-                headers: this.authHeaders({ 'Content-Type': 'text/csv' }),
-                body: csvText
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'CSV import failed.');
-            const s = data.summary;
-            this.toast(`CSV imported: +${s.franchisesAdded} franchises, ${s.franchisesUpdated} updated, +${s.entriesAdded} entries.`, 'success');
-            await this.fetchAdminDashboard();
-            if (window.app && window.WatchOrderDB) {
-                await WatchOrderDB.syncMatchedWithServer(app.entries);
-                app.render();
+        return this.runGuarded('upload-csv', async () => {
+            try {
+                const csvText = await file.text();
+                const res = await this.fetchWithTimeout(`/api/admin/db/import-csv?updateExisting=${upd}`, {
+                    method: 'POST',
+                    headers: this.authHeaders({ 'Content-Type': 'text/csv' }),
+                    body: csvText
+                }, 30000);
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'CSV import failed.');
+                const s = data.summary;
+                this.toast(`CSV imported: +${s.franchisesAdded} franchises, ${s.franchisesUpdated} updated, +${s.entriesAdded} entries.`, 'success');
+                await this.fetchAdminDashboard();
+                if (window.app && window.WatchOrderDB) {
+                    await WatchOrderDB.syncMatchedWithServer(app.entries);
+                    app.render();
+                }
+            } catch (err) {
+                this.toast(`CSV import failed: ${this.esc(err.message)}`, 'error');
+            } finally {
+                e.target.value = '';
             }
-        } catch (err) {
-            this.toast(`CSV import failed: ${this.esc(err.message)}`, 'error');
-        } finally {
-            e.target.value = '';
-        }
+        });
     },
 
     async deleteFranchise(id) {
-        try {
-            const res = await fetch(`/api/admin/db/franchises/${encodeURIComponent(id)}`, {
-                method: 'DELETE',
-                headers: this.authHeaders()
-            });
-            const data = await res.json();
-            if (!res.ok) throw new Error(data.error || 'Delete failed.');
-            this.toast('Removed franchise from Master DB (your personal library is unchanged).', 'info');
-            this.fetchBrowsePage(this.browseState.page);
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded(`delete-${id}`, async () => {
+            try {
+                const res = await this.fetchWithTimeout(`/api/admin/db/franchises/${encodeURIComponent(id)}`, {
+                    method: 'DELETE',
+                    headers: this.authHeaders()
+                }, 12000);
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Delete failed.');
+                this.toast('Removed franchise from Master DB (your personal library is unchanged).', 'info');
+                this.fetchBrowsePage(this.browseState.page);
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     async exportFullDatabase() {
-        try {
-            const res = await fetch('/api/admin/db/export', {
-                headers: this.authHeaders(),
-                cache: 'no-store'
-            });
-            if (!res.ok) throw new Error('Admin sign-in required to export full database.');
-            const blob = await res.blob();
-            const url = URL.createObjectURL(blob);
-            const a = document.createElement('a');
-            a.href = url;
-            a.download = `anitrack-master-watch-orders-${new Date().toISOString().slice(0, 10)}.json`;
-            a.click();
-            URL.revokeObjectURL(url);
-            this.toast('Exported complete Master Watch Order Database JSON!', 'success');
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
-        }
+        return this.runGuarded('export-db', async () => {
+            try {
+                const res = await this.fetchWithTimeout('/api/admin/db/export', {
+                    headers: this.authHeaders(),
+                    cache: 'no-store'
+                }, 30000);
+                if (!res.ok) throw new Error('Admin sign-in required to export full database.');
+                const blob = await res.blob();
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `anitrack-master-watch-orders-${new Date().toISOString().slice(0, 10)}.json`;
+                a.click();
+                URL.revokeObjectURL(url);
+                this.toast('Exported complete Master Watch Order Database JSON!', 'success');
+            } catch (err) {
+                this.toast(this.esc(err.message), 'error');
+            }
+        });
     },
 
     renderAdminPanel() {
