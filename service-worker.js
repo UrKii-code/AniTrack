@@ -1,4 +1,4 @@
-const CACHE_NAME = 'anitrack-v8.2';
+const CACHE_NAME = 'anitrack-v8.3';
 
 // Dynamically determine the base path (e.g. '/' or '/AniTrack/') based on service worker location
 const BASE_PATH = self.location.pathname.substring(0, self.location.pathname.lastIndexOf('/') + 1);
@@ -11,15 +11,15 @@ const RELATIVE_ASSETS = [
   'icon-512.png',
   'apple-touch-icon.png',
   'favicon.png',
-  'css/tailwind.built.css?v=8.2',
-  'css/style.css?v=8.2',
-  'js/storage.js?v=8.2',
-  'js/ui.js?v=8.2',
-  'js/catalogue.js?v=8.2',
-  'js/collection.js?v=8.2',
-  'js/watch-order-db.js?v=8.2',
-  'js/franchise.js?v=8.2',
-  'js/app.js?v=8.2'
+  'css/tailwind.built.css?v=8.3',
+  'css/style.css?v=8.3',
+  'js/storage.js?v=8.3',
+  'js/ui.js?v=8.3',
+  'js/catalogue.js?v=8.3',
+  'js/collection.js?v=8.3',
+  'js/watch-order-db.js?v=8.3',
+  'js/franchise.js?v=8.3',
+  'js/app.js?v=8.3'
 ];
 
 const STATIC_ASSETS = RELATIVE_ASSETS.map(asset => BASE_PATH + asset).concat([

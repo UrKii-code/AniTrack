@@ -350,11 +350,19 @@ const ImporterUI = {
                 headers: this.authHeaders(),
                 cache: 'no-store'
             }, 8000);
-            if (res.ok) {
+            const ct = res.headers.get('content-type') || '';
+            if (res.ok && ct.includes('application/json')) {
                 this.authStatus = await res.json();
+            } else {
+                const detail = !res.ok
+                    ? `Admin API returned HTTP ${res.status}.`
+                    : 'Admin backend API is not active on this URL (received HTML instead of JSON).';
+                this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false };
+                this.authError = detail;
             }
-        } catch {
-            this.authStatus = { configured: false, mode: 'needs_setup', authenticated: false };
+        } catch (err) {
+            this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false };
+            this.authError = err && err.message ? err.message : 'Unable to reach Admin API server.';
         }
         if (this.activeTab === 'admin') this.renderAdminPanel();
     },
@@ -395,8 +403,17 @@ const ImporterUI = {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password })
                 });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.error || 'Setup failed.');
+                const ct = res.headers.get('content-type') || '';
+                const data = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+                if (!res.ok) {
+                    const fallback = ct.includes('application/json')
+                        ? `Setup failed (HTTP ${res.status}).`
+                        : `Setup failed: server returned HTTP ${res.status} (backend API missing or unreachable).`;
+                    throw new Error(data.error || fallback);
+                }
+                if (!data.token) {
+                    throw new Error('Setup failed: invalid response from server (no session token received).');
+                }
                 this.adminToken = data.token;
                 this.authStatus = { configured: true, mode: 'claimed', authenticated: true };
                 this.authError = '';
@@ -453,8 +470,17 @@ const ImporterUI = {
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ password })
                 });
-                const data = await res.json().catch(() => ({}));
-                if (!res.ok) throw new Error(data.error || 'Invalid password.');
+                const ct = res.headers.get('content-type') || '';
+                const data = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
+                if (!res.ok) {
+                    const fallback = ct.includes('application/json')
+                        ? `Sign-in failed (HTTP ${res.status}).`
+                        : `Sign-in failed: server returned HTTP ${res.status} (backend API missing or unreachable).`;
+                    throw new Error(data.error || fallback);
+                }
+                if (!data.token) {
+                    throw new Error('Sign-in failed: invalid response from server.');
+                }
                 this.adminToken = data.token;
                 this.authStatus.authenticated = true;
                 this.authError = '';
@@ -791,7 +817,21 @@ const ImporterUI = {
 
         if (!this.authStatus.authenticated) {
             const errBox = `<div id="admin-auth-error" class="${this.authError ? '' : 'hidden '}text-[11px] text-rose-200 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2 leading-snug">${this.esc(this.authError)}</div>`;
-            if (this.authStatus.mode === 'needs_setup') {
+            if (this.authStatus.mode === 'backend_unavailable') {
+                panel.innerHTML = `
+                    <div class="max-w-md mx-auto my-6 bg-slate-950/90 border border-amber-500/30 rounded-2xl p-5 space-y-3">
+                        <div class="flex items-center gap-2 text-amber-300 font-bold text-sm">
+                            <i class="fa-solid fa-plug-circle-xmark"></i>
+                            <span>Admin Server Unavailable</span>
+                        </div>
+                        <p class="text-xs text-slate-400 leading-relaxed">
+                            The Admin Import Manager requires the live backend API server (<code>/api/admin/auth/*</code>). It cannot save an admin password while offline or on a static-only copy.
+                        </p>
+                        ${errBox}
+                        <button type="button" onclick="ImporterUI.authError=''; ImporterUI.checkAuthStatus();" class="w-full py-2.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer">Retry Connection</button>
+                    </div>
+                `;
+            } else if (this.authStatus.mode === 'needs_setup') {
                 panel.innerHTML = `
                     <form novalidate onsubmit="ImporterUI.submitBootstrap(event)" class="max-w-md mx-auto my-6 bg-slate-950/90 border border-cyber-cyan/30 rounded-2xl p-5 space-y-3">
                         <div class="flex items-center gap-2 text-cyber-cyan font-bold text-sm">
