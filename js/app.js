@@ -10,6 +10,8 @@ class AniTrackApp {
         this.platforms = [];
         this.hiddenFranchiseIds = [];
         this.showHiddenFranchises = false;
+        this.watchOrderPrefs = {};
+        this._lastActiveMasterIds = new Set();
         this.defaultPlatforms = { anime: '', manga: '' };
         this.preferredApiSource = 'kitsu'; 
         
@@ -54,7 +56,11 @@ class AniTrackApp {
         this.setupPWA();
         this.detectInstalledState();
         this.checkAutoBackupSchedule();
+        this._lastActiveMasterIds = new Set(
+            FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs).map(x => x.id)
+        );
         this.render();
+        this.syncMasterDBMatches(false);
     }
 
     // UI Helpers delegation
@@ -62,7 +68,12 @@ class AniTrackApp {
     normalizeTitle(str) { return UIModule.normalizeTitle(str); }
     showToast(msg, type) { UIModule.showToast(msg, type); }
     openModal(id, entryId) { UIModule.openModal(id, entryId); }
-    closeModal(id) { UIModule.closeModal(id); }
+    closeModal(id) {
+        if (id === 'master-db-modal' && window.ImporterUI && typeof ImporterUI.onClose === 'function') {
+            ImporterUI.onClose();
+        }
+        UIModule.closeModal(id);
+    }
     showConfirmDialog(title, message, onConfirm) { UIModule.showConfirmDialog(title, message, onConfirm); }
     getAdaptationBadgeInfo(status) { return UIModule.getAdaptationBadgeInfo(status); }
 
@@ -77,7 +88,7 @@ class AniTrackApp {
     setupEventListeners() {
         window.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
-                ['entry-modal', 'platforms-modal', 'platform-form-modal', 'confirm-modal', 'data-modal', 'franchise-wizard-modal', 'edit-franchise-modal', 'cover-franchise-modal', 'add-franchise-entry-modal'].forEach(id => this.closeModal(id));
+                ['entry-modal', 'platforms-modal', 'platform-form-modal', 'confirm-modal', 'data-modal', 'franchise-wizard-modal', 'edit-franchise-modal', 'cover-franchise-modal', 'add-franchise-entry-modal', 'master-db-modal'].forEach(id => this.closeModal(id));
                 document.querySelectorAll('.card-action-menu').forEach(m => m.classList.add('hidden'));
             }
         });
@@ -111,9 +122,13 @@ class AniTrackApp {
     setupPWA() {
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./service-worker.js', { scope: './' }).catch(err => {
-                    console.warn('PWA: Service Worker registration error:', err);
-                });
+                navigator.serviceWorker.register('./service-worker.js?v=7.0', { scope: './' })
+                    .then((reg) => {
+                        if (reg && typeof reg.update === 'function') reg.update().catch(() => {});
+                    })
+                    .catch(err => {
+                        console.warn('PWA: Service Worker registration error:', err);
+                    });
             });
         }
 
@@ -577,6 +592,7 @@ class AniTrackApp {
         
         if (savedEntryRecord) {
             this.syncCollectionUpdatesToFranchises(savedEntryRecord);
+            this.checkFranchiseActivationChanges(true);
         }
 
         this.closeModal('entry-modal');
@@ -627,6 +643,7 @@ class AniTrackApp {
                 });
                 this.saveEntriesToStorage();
                 this.saveFranchisesToStorage();
+                this.checkFranchiseActivationChanges(true);
                 this.showToast(`Removed "${this.escapeHTML(this.getEntryTitle(entry))}"`, 'info');
                 this.render();
             }
@@ -1453,6 +1470,11 @@ class AniTrackApp {
         this.activeFranchiseId = franchiseId;
         document.getElementById('watch-order-search-wrapper').classList.add('hidden');
         this.render();
+        if (window.WatchOrderDB && !WatchOrderDB.getFranchiseById(franchiseId) && typeof WatchOrderDB.fetchFranchiseDetail === 'function') {
+            WatchOrderDB.fetchFranchiseDetail(franchiseId).then(fr => {
+                if (fr && this.activeFranchiseId === franchiseId) this.render();
+            });
+        }
     }
 
     closeFranchiseDetail() {
@@ -1818,7 +1840,13 @@ class AniTrackApp {
 
         document.getElementById('badge-anime-count').textContent = animeCnt;
         document.getElementById('badge-manga-count').textContent = mangaCnt;
-        document.getElementById('badge-franchise-count').textContent = this.franchises.length;
+        const activeMasterItems = FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs);
+        const masterCoveredIds = new Set(activeMasterItems.map(x => x.id));
+        const standaloneCustomCount = this.franchises.filter(f => {
+            const match = FranchiseModule.findMatchingMasterFranchise(f);
+            return !(match && masterCoveredIds.has(match.id));
+        }).length;
+        document.getElementById('badge-franchise-count').textContent = activeMasterItems.length + standaloneCustomCount;
     }
 
     renderTabs() {
@@ -1871,7 +1899,24 @@ class AniTrackApp {
                 loadMoreBtn.classList.add('hidden');
                 emptyState.classList.add('hidden');
                 detailContainer.classList.remove('hidden');
+
+                const masterFr = window.WatchOrderDB ? WatchOrderDB.getFranchiseById(this.activeFranchiseId) : null;
+                if (masterFr) {
+                    FranchiseModule.renderMasterFranchiseDetail(
+                        masterFr.id,
+                        this.entries,
+                        this.watchOrderTitleDisplayMode,
+                        this.watchOrderPrefs
+                    );
+                    return;
+                }
+
                 const franc = this.franchises.find(f => f.id === this.activeFranchiseId);
+                if (!franc) {
+                    this.activeFranchiseId = null;
+                    this.renderGrid();
+                    return;
+                }
                 FranchiseModule.renderFranchiseDetail(franc, this.entries, this.watchOrderTitleDisplayMode);
                 return;
             } else {
@@ -1881,73 +1926,119 @@ class AniTrackApp {
                 
                 const includeHidden = document.getElementById('include-hidden-franchises-checkbox')?.checked || false;
 
-                const filteredFrancs = this.franchises.map(franc => {
-                    const isHidden = this.hiddenFranchiseIds.includes(franc.id);
+                // Strictly show only Master Franchises with >= 1 matching anime in user's library
+                const activeMasters = FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs);
+                const coveredMasterIds = new Set(activeMasters.map(item => item.id));
+
+                // Avoid duplicate cards: hide legacy custom franchise cards only if they duplicate an already-active master franchise?
+                // Keep standalone custom franchises, and keep non-matching legacy franchises visible!
+                const legacyCustomItems = this.franchises
+                    .filter(franc => {
+                        const matchedMaster = FranchiseModule.findMatchingMasterFranchise(franc);
+                        return !(matchedMaster && coveredMasterIds.has(matchedMaster.id));
+                    })
+                    .map(franc => ({
+                        sourceType: 'legacy',
+                        id: franc.id,
+                        franc,
+                        progress: FranchiseModule.getFranchiseProgress(franc, this.entries)
+                    }));
+
+                const combined = [...activeMasters, ...legacyCustomItems];
+
+                // Update compact database status line
+                const dbStatsEl = document.getElementById('watch-order-db-status');
+                if (dbStatsEl && window.WatchOrderDB) {
+                    const stats = WatchOrderDB.getStats();
+                    dbStatsEl.innerHTML = `<span class="text-slate-400">${activeMasters.length.toLocaleString()} synced of ${stats.franchises.toLocaleString()} stored (${stats.entries.toLocaleString()} entries)${stats.serverConnected ? '' : ' · offline cache'}</span>`;
+                }
+
+                const filteredFrancs = combined.map(item => {
+                    const isHidden = this.hiddenFranchiseIds.includes(item.id);
                     if (!includeHidden && isHidden) return null;
                     if (includeHidden && !isHidden && this.showHiddenFranchises) return null;
 
                     if (!this.watchOrderSearchQuery) {
-                        return { franc, matchedTitle: null, isHidden };
+                        return { item, matchedTitle: null, isHidden };
                     }
 
                     const q = this.normalizeTitle(this.watchOrderSearchQuery);
-                    const francNameMatch = this.normalizeTitle(franc.name).includes(q);
-                    
-                    let matchedEntryTitle = null;
-                    const titleMatch = franc.entries.some(e => {
-                        const eEng = this.normalizeTitle(e.titleEnglish);
-                        const eRom = this.normalizeTitle(e.titleRomanji);
-                        if (eEng.includes(q) || eRom.includes(q)) {
-                            matchedEntryTitle = e.titleEnglish;
-                            return true;
-                        }
-                        return false;
-                    });
-
-                    if (francNameMatch || titleMatch) {
-                        return { franc, matchedTitle: matchedEntryTitle, isHidden };
+                    if (item.sourceType === 'master') {
+                        const fr = item.franchise;
+                        const nameMatch = this.normalizeTitle(fr.name).includes(q) ||
+                            (fr.alternativeNames || []).some(a => this.normalizeTitle(a).includes(q));
+                        let matchedEntryTitle = null;
+                        const entryMatch = WatchOrderDB.getAllEntriesForFranchise(fr.id).some(e => {
+                            if (this.normalizeTitle(e.titles.english).includes(q) ||
+                                this.normalizeTitle(e.titles.romanji).includes(q) ||
+                                (e.titles.alternatives || []).some(a => this.normalizeTitle(a).includes(q))) {
+                                matchedEntryTitle = e.titles.english;
+                                return true;
+                            }
+                            return false;
+                        });
+                        if (nameMatch || entryMatch) return { item, matchedTitle: matchedEntryTitle, isHidden };
+                        return null;
+                    } else {
+                        const franc = item.franc;
+                        const nameMatch = this.normalizeTitle(franc.name).includes(q);
+                        let matchedEntryTitle = null;
+                        const titleMatch = (franc.entries || []).some(e => {
+                            if (this.normalizeTitle(e.titleEnglish).includes(q) || this.normalizeTitle(e.titleRomanji).includes(q)) {
+                                matchedEntryTitle = e.titleEnglish;
+                                return true;
+                            }
+                            return false;
+                        });
+                        if (nameMatch || titleMatch) return { item, matchedTitle: matchedEntryTitle, isHidden };
+                        return null;
                     }
-                    return null;
                 }).filter(Boolean);
 
                 // Sort Watch Order Franchises
                 filteredFrancs.sort((a, b) => {
-                    const francA = a.franc;
-                    const francB = b.franc;
+                    const nameA = a.item.sourceType === 'master' ? a.item.franchise.name : a.item.franc.name;
+                    const nameB = b.item.sourceType === 'master' ? b.item.franchise.name : b.item.franc.name;
+                    const pctA = a.item.sourceType === 'master' ? a.item.progress.fullPct : a.item.progress.pct;
+                    const pctB = b.item.sourceType === 'master' ? b.item.progress.fullPct : b.item.progress.pct;
 
-                    if (this.watchOrderSortBy === 'complete_desc' || this.watchOrderSortBy === 'complete_asc') {
-                        const progA = FranchiseModule.getFranchiseProgress(francA, this.entries).pct;
-                        const progB = FranchiseModule.getFranchiseProgress(francB, this.entries).pct;
-                        if (this.watchOrderSortBy === 'complete_desc') {
-                            return progB - progA;
-                        } else {
-                            return progA - progB;
-                        }
-                    } else if (this.watchOrderSortBy === 'title_asc') {
-                        return (francA.name || '').localeCompare(francB.name || '', undefined, { sensitivity: 'base' });
-                    } else {
-                        // Default: 'updated' (Recent updates)
-                        const timeA = francA.updatedAt || francA.createdAt || 0;
-                        const timeB = francB.updatedAt || francB.createdAt || 0;
-                        return timeB - timeA;
+                    if (this.watchOrderSortBy === 'complete_desc') return pctB - pctA;
+                    if (this.watchOrderSortBy === 'complete_asc') return pctA - pctB;
+                    if (this.watchOrderSortBy === 'title_asc') {
+                        return (nameA || '').localeCompare(nameB || '', undefined, { sensitivity: 'base' });
                     }
+                    // Default: most saved/recently updated
+                    const savedA = a.item.progress.savedEntries || 0;
+                    const savedB = b.item.progress.savedEntries || 0;
+                    if (savedA !== savedB) return savedB - savedA;
+                    return (nameA || '').localeCompare(nameB || '', undefined, { sensitivity: 'base' });
                 });
 
                 if (filteredFrancs.length === 0) {
                     grid.innerHTML = '';
                     emptyState.classList.remove('hidden');
                     emptyState.classList.add('flex');
-                    document.getElementById('empty-title').textContent = this.watchOrderSearchQuery ? 'No Matching Franchises' : 'No Franchises Found';
-                    document.getElementById('empty-desc').textContent = this.watchOrderSearchQuery ? 'No franchise or title matched your search query.' : 'Create your first franchise watch order using the button above.';
-                    document.getElementById('empty-action-btn').innerHTML = '<i class="fa-solid fa-plus text-xs"></i> Create Franchise';
-                    document.getElementById('empty-action-btn').setAttribute('onclick', "app.openModal('franchise-wizard-modal')");
+                    document.getElementById('empty-title').textContent = this.watchOrderSearchQuery
+                        ? 'No Matching Active Franchises'
+                        : 'No Active Watch Orders Yet';
+                    document.getElementById('empty-desc').textContent = this.watchOrderSearchQuery
+                        ? 'No synced franchise matched your search query.'
+                        : 'Add any anime (like Naruto, Attack on Titan, Fate, or Dragon Ball) to automatically activate its complete verified watch order here.';
+                    const emptyBtn = document.getElementById('empty-action-btn');
+                    emptyBtn.innerHTML = '<i class="fa-solid fa-plus text-xs"></i> Add Anime to Library';
+                    emptyBtn.setAttribute('onclick', "app.openModal('entry-modal')");
                     loadMoreBtn.classList.add('hidden');
                     return;
                 }
 
                 emptyState.classList.add('hidden');
                 emptyState.classList.remove('flex');
-                grid.innerHTML = filteredFrancs.map(item => FranchiseModule.createFranchiseCardHTML(item.franc, item.matchedTitle, item.isHidden, this.entries)).join('');
+                grid.innerHTML = filteredFrancs.map(({ item, matchedTitle, isHidden }) => {
+                    if (item.sourceType === 'master') {
+                        return FranchiseModule.createMasterFranchiseCardHTML(item, matchedTitle, isHidden);
+                    }
+                    return FranchiseModule.createFranchiseCardHTML(item.franc, matchedTitle, isHidden, this.entries);
+                }).join('');
                 loadMoreBtn.classList.add('hidden');
                 return;
             }
@@ -2394,6 +2485,7 @@ class AniTrackApp {
                 this.saveHiddenFranchisesToStorage();
                 this.savePlatformsToStorage();
                 this.saveDefaultsToStorage();
+                this.checkFranchiseActivationChanges(false);
 
                 this.showToast('Successfully restored Full Backup v2!', 'success');
                 this.closeModal('data-modal');
@@ -2508,6 +2600,7 @@ class AniTrackApp {
                 processEntries(xmlDoc.querySelectorAll('manga'), 'manga');
 
                 this.saveEntriesToStorage();
+                this.checkFranchiseActivationChanges(true);
                 this.showToast(`MAL Import Complete: Added ${addedCount}, Updated ${updatedCount}, Skipped ${skippedCount}`, 'success');
                 this.closeModal('data-modal');
                 this.render();
@@ -2666,6 +2759,258 @@ class AniTrackApp {
         StorageModule.saveAutoBackupConfig(this.autoBackupConfig);
         this.updateAutoBackupUI();
         this.showToast('Automatic backup schedule saved successfully!', 'success');
+    }
+
+    // ==========================================
+    // Permanent Master Watch Order DB Controls
+    // ==========================================
+
+    checkFranchiseActivationChanges(notify = false) {
+        const currentActive = FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs);
+        const currentIds = new Set(currentActive.map(x => x.id));
+        const prevIds = this._lastActiveMasterIds || new Set();
+
+        const newlyActivated = currentActive.filter(x => !prevIds.has(x.id));
+        if (notify && newlyActivated.length > 0) {
+            if (newlyActivated.length === 1) {
+                this.showToast(`Activated "${this.escapeHTML(newlyActivated[0].franchise.name)}" Watch Order!`, 'success');
+            } else {
+                this.showToast(`Activated ${newlyActivated.length} Watch Order franchises!`, 'success');
+            }
+        }
+
+        // If user was viewing a master franchise that just had its last anime removed, return cleanly to grid
+        if (this.activeFranchiseId && window.WatchOrderDB?.getFranchiseById(this.activeFranchiseId) && !currentIds.has(this.activeFranchiseId)) {
+            this.activeFranchiseId = null;
+        }
+
+        this._lastActiveMasterIds = currentIds;
+        this.syncMasterDBMatches(notify);
+    }
+
+    syncMasterDBMatches(notify = false) {
+        if (!window.WatchOrderDB || typeof WatchOrderDB.syncMatchedWithServer !== 'function') return;
+        if (this._serverMatchTimer) clearTimeout(this._serverMatchTimer);
+        this._serverMatchTimer = setTimeout(async () => {
+            const prevActive = new Set(this._lastActiveMasterIds || []);
+            const res = await WatchOrderDB.syncMatchedWithServer(this.entries);
+            if (!res.connected) return;
+            const afterActive = FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs);
+            const afterIds = new Set(afterActive.map(x => x.id));
+            const added = afterActive.filter(x => !prevActive.has(x.id));
+            if (notify && added.length === 1) {
+                this.showToast(`Activated "${this.escapeHTML(added[0].franchise.name)}" Watch Order!`, 'success');
+            } else if (notify && added.length > 1) {
+                this.showToast(`Activated ${added.length} Watch Order franchises!`, 'success');
+            }
+            this._lastActiveMasterIds = afterIds;
+            this.render();
+        }, 180);
+    }
+
+    addMasterEntryToLibrary(franchiseId, entryId) {
+        if (!window.WatchOrderDB) return;
+        const entry = WatchOrderDB.getEntryById(entryId);
+        if (!entry) return;
+
+        // Prevent duplicate library entries using exact ID & title matching
+        const existing = FranchiseModule.matchEntryToCollection(entry, this.entries);
+        if (existing) {
+            this.showToast(`"${this.escapeHTML(this.getEntryTitle(existing))}" is already in your library!`, 'info');
+            this.render();
+            return;
+        }
+
+        const newRecord = {
+            id: 'entry-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+            internalId: 'entry-' + Date.now() + '-' + Math.random().toString(36).substring(2, 6),
+            source: {
+                provider: entry.externalIds?.mal ? 'mal' : (entry.externalIds?.kitsu ? 'kitsu' : (entry.externalIds?.anilist ? 'anilist' : 'master-db')),
+                providerId: entry.externalIds?.mal || entry.externalIds?.kitsu || entry.externalIds?.anilist || entry.entryId
+            },
+            externalIds: {
+                kitsu: entry.externalIds?.kitsu || null,
+                anilist: entry.externalIds?.anilist || null,
+                mal: entry.externalIds?.mal || null
+            },
+            titles: {
+                english: entry.titles.english,
+                romanji: entry.titles.romanji || entry.titles.english,
+                japanese: entry.titles.japanese || '',
+                alternatives: Array.isArray(entry.titles.alternatives) ? [...entry.titles.alternatives] : []
+            },
+            preferredTitleMode: this.watchOrderTitleDisplayMode || 'english',
+            title: entry.titles.english,
+            titleEnglish: entry.titles.english,
+            titleRomanji: entry.titles.romanji || entry.titles.english,
+            category: 'anime',
+            status: 'active',
+            currentProgress: 0,
+            totalProgress: entry.episodes || 0,
+            externalRating: 0,
+            ratingSource: '',
+            ratingUpdatedAt: '',
+            season: entry.releaseDate || (entry.year ? `${entry.format} (${entry.year})` : entry.format),
+            coverUrl: entry.coverUrl || '',
+            externalUrl: entry.sourceUrl || '',
+            updatedAt: Date.now()
+        };
+
+        this.entries.unshift(newRecord);
+        this.saveEntriesToStorage();
+        this.checkFranchiseActivationChanges(false);
+        this.showToast(`Added "${this.escapeHTML(entry.titles.english)}" to your library!`, 'success');
+        this.render();
+    }
+
+    markEntryCompleted(id, e) {
+        if (e) e.stopPropagation();
+        const entry = this.entries.find(item => item.id === id);
+        if (!entry) return;
+        entry.status = 'completed';
+        if (entry.totalProgress > 0) entry.currentProgress = entry.totalProgress;
+        entry.updatedAt = Date.now();
+        this.saveEntriesToStorage();
+        this.syncCollectionUpdatesToFranchises(entry);
+        this.showToast(`Completed "${this.escapeHTML(this.getEntryTitle(entry))}"!`, 'success');
+        this.render();
+    }
+
+    _ensureFranchisePrefs(franchiseId) {
+        if (!this.watchOrderPrefs || typeof this.watchOrderPrefs !== 'object') {
+            this.watchOrderPrefs = {};
+        }
+        if (!this.watchOrderPrefs[franchiseId]) {
+            this.watchOrderPrefs[franchiseId] = {};
+        }
+        return this.watchOrderPrefs[franchiseId];
+    }
+
+    setFranchiseOrderType(franchiseId, orderType) {
+        const prefs = this._ensureFranchisePrefs(franchiseId);
+        prefs.selectedOrderType = orderType;
+        StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
+        this.render();
+    }
+
+    setMasterEntryFilter(franchiseId, filter) {
+        const prefs = this._ensureFranchisePrefs(franchiseId);
+        prefs.entryFilter = filter;
+        StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
+        this.render();
+    }
+
+    toggleMasterPrefFlag(franchiseId, flag, value) {
+        const prefs = this._ensureFranchisePrefs(franchiseId);
+        prefs[flag] = !!value;
+        StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
+        this.render();
+    }
+
+    moveMasterCustomOrder(franchiseId, entryId, direction) {
+        const prefs = this._ensureFranchisePrefs(franchiseId);
+        const resolved = FranchiseModule.getResolvedMasterEntries(franchiseId, this.watchOrderPrefs);
+        const list = resolved.entries.map(e => e.entryId);
+        const idx = list.indexOf(entryId);
+        if (idx === -1) return;
+        const target = direction === 'up' ? idx - 1 : idx + 1;
+        if (target < 0 || target >= list.length) return;
+        [list[idx], list[target]] = [list[target], list[idx]];
+        prefs.customOrder = list;
+        prefs.selectedOrderType = 'custom';
+        StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
+        this.render();
+    }
+
+    resetMasterCustomOrder(franchiseId) {
+        const prefs = this._ensureFranchisePrefs(franchiseId);
+        delete prefs.customOrder;
+        prefs.selectedOrderType = 'recommended';
+        StorageModule.saveUserWatchPrefs(this.watchOrderPrefs);
+        this.showToast('Reset to original Recommended Order', 'info');
+        this.render();
+    }
+
+    openMasterDBModal(tab = 'browse') {
+        if (window.ImporterUI && typeof ImporterUI.open === 'function') {
+            ImporterUI.open(tab);
+            return;
+        }
+        this.renderMasterDBModal();
+        this.openModal('master-db-modal');
+    }
+
+    renderMasterDBModal() {
+        if (!window.WatchOrderDB) return;
+        const stats = WatchOrderDB.getStats();
+        const statsEl = document.getElementById('master-db-stats-bar');
+        if (statsEl) {
+            statsEl.innerHTML = `
+                <span class="px-2.5 py-1 rounded-lg bg-cyber-cyan/15 text-cyber-cyan border border-cyber-cyan/30 font-bold text-xs">${stats.franchises} Permanent Franchises</span>
+                <span class="px-2.5 py-1 rounded-lg bg-brand-500/15 text-brand-300 border border-brand-500/30 font-bold text-xs">${stats.entries} Verified Entries</span>
+                <span class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-xs">Updated: ${this.escapeHTML(stats.lastUpdated)}</span>
+            `;
+        }
+
+        const activeIds = new Set(FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs).map(x => x.id));
+        const listEl = document.getElementById('master-db-franchise-list');
+        if (listEl) {
+            const allFr = WatchOrderDB.getAllFranchises().sort((a, b) => a.name.localeCompare(b.name));
+            listEl.innerHTML = allFr.map(fr => {
+                const isActive = activeIds.has(fr.id);
+                const count = WatchOrderDB.getAllEntriesForFranchise(fr.id).length;
+                const orderTypes = WatchOrderDB.getAvailableOrderTypes(fr.id).map(t => WatchOrderDB.ORDER_TYPE_LABELS[t]?.replace(' Order', '') || t).join(', ');
+                return `
+                    <div class="bg-slate-950/85 border ${isActive ? 'border-emerald-500/35' : 'border-slate-800'} rounded-xl p-3 flex items-center justify-between gap-3">
+                        <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="text-xs font-bold text-white">${this.escapeHTML(fr.name)}</span>
+                                <span class="px-1.5 py-0.5 rounded text-[9px] font-bold border ${isActive ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-slate-800 text-slate-400 border-slate-700'}">${isActive ? 'Active (Synced)' : 'Stored (Hidden)'}</span>
+                            </div>
+                            <p class="text-[10px] text-slate-400 mt-0.5 truncate">${count} entries · Orders: ${this.escapeHTML(orderTypes)}</p>
+                        </div>
+                        ${isActive ? `<button type="button" onclick="app.closeModal('master-db-modal'); app.setCategory('franchise'); app.openFranchiseDetail('${this.escapeHTML(fr.id)}');" class="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-cyber-cyan/15 hover:bg-cyber-cyan/25 text-cyber-cyan border border-cyber-cyan/30 shrink-0">Open</button>` : ''}
+                    </div>
+                `;
+            }).join('');
+        }
+    }
+
+    importMasterDBUpdateFile(e) {
+        const file = e.target.files?.[0];
+        if (!file || !window.WatchOrderDB) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            try {
+                const payload = JSON.parse(ev.target.result);
+                const { patchBundle, summary } = WatchOrderDB.importFranchiseUpdateJSON(payload);
+                StorageModule.saveMasterDBUpdates(patchBundle);
+                this.checkFranchiseActivationChanges(false);
+                this.renderMasterDBModal();
+                this.render();
+                this.showToast(
+                    `Master DB updated: +${summary.franchisesAdded} franchises, ${summary.franchisesUpdated} updated, +${summary.entriesAdded} entries (user progress preserved!)`,
+                    'success'
+                );
+            } catch (err) {
+                this.showToast(`Invalid update JSON: ${this.escapeHTML(err.message)}`, 'error');
+            }
+        };
+        reader.readAsText(file);
+        e.target.value = '';
+    }
+
+    exportMasterDBJSON() {
+        if (!window.WatchOrderDB) return;
+        const data = WatchOrderDB.exportMasterDBJSON();
+        const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `anitrack-master-watch-orders-${new Date().toISOString().slice(0, 10)}.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+        this.showToast('Exported Master Watch Order Database JSON', 'success');
     }
 }
 

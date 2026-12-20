@@ -12,7 +12,9 @@ const StorageModule = {
         PREFERRED_SOURCE_KEY: 'anitrackPreferredMetadataSource',
         HIDDEN_FRANCHISES_KEY: 'anitrack_hidden_franchises_v1',
         WATCH_ORDER_TITLE_MODE_KEY: 'anitrack_watch_order_title_mode_v1',
-        AUTO_BACKUP_KEY: 'anitrack_auto_backup_config_v1'
+        AUTO_BACKUP_KEY: 'anitrack_auto_backup_config_v1',
+        MASTER_DB_UPDATES_KEY: 'anitrack_master_db_updates_v1',
+        USER_WATCH_PREFS_KEY: 'anitrack_user_watch_prefs_v1'
     },
 
     getDefaultPlatforms() {
@@ -95,7 +97,8 @@ const StorageModule = {
                     source: item.source || { provider: item.externalId?.startsWith('anilist') ? 'anilist' : 'kitsu', providerId: item.externalId || null },
                     externalIds: {
                         kitsu: item.externalIds?.kitsu || (item.externalId?.startsWith('kitsu-') ? item.externalId.replace('kitsu-', '') : null),
-                        anilist: item.externalIds?.anilist || (item.externalId?.startsWith('anilist-') ? item.externalId.replace('anilist-', '') : null)
+                        anilist: item.externalIds?.anilist || (item.externalId?.startsWith('anilist-') ? item.externalId.replace('anilist-', '') : null),
+                        mal: item.externalIds?.mal || (item.source?.provider === 'mal' ? item.source?.providerId : null)
                     },
                     titles: {
                         english: item.titles?.english || item.titleEnglish || item.title || 'Untitled',
@@ -192,6 +195,12 @@ const StorageModule = {
                 appInstance.watchOrderTitleDisplayMode = 'english';
                 localStorage.setItem(this.KEYS.WATCH_ORDER_TITLE_MODE_KEY, appInstance.watchOrderTitleDisplayMode);
             }
+
+            // Load separated Master DB update patches & User Watch Order preferences
+            if (window.WatchOrderDB) {
+                WatchOrderDB.loadUpdates(this.loadMasterDBUpdates());
+            }
+            appInstance.watchOrderPrefs = this.loadUserWatchPrefs();
         } catch (e) {
             console.error('Failed to load from localStorage', e);
             appInstance.entries = [];
@@ -286,6 +295,43 @@ const StorageModule = {
         }
     },
 
+    loadMasterDBUpdates() {
+        try {
+            const raw = localStorage.getItem(this.KEYS.MASTER_DB_UPDATES_KEY);
+            return raw ? JSON.parse(raw) : null;
+        } catch (e) {
+            console.error('Failed to load master DB updates', e);
+            return null;
+        }
+    },
+
+    saveMasterDBUpdates(patchBundle) {
+        try {
+            localStorage.setItem(this.KEYS.MASTER_DB_UPDATES_KEY, JSON.stringify(patchBundle));
+        } catch (e) {
+            console.error('Failed to save master DB updates', e);
+        }
+    },
+
+    loadUserWatchPrefs() {
+        try {
+            const raw = localStorage.getItem(this.KEYS.USER_WATCH_PREFS_KEY);
+            const parsed = raw ? JSON.parse(raw) : {};
+            return (parsed && typeof parsed === 'object') ? parsed : {};
+        } catch (e) {
+            console.error('Failed to load user watch order preferences', e);
+            return {};
+        }
+    },
+
+    saveUserWatchPrefs(prefs) {
+        try {
+            localStorage.setItem(this.KEYS.USER_WATCH_PREFS_KEY, JSON.stringify(prefs || {}));
+        } catch (e) {
+            console.error('Failed to save user watch order preferences', e);
+        }
+    },
+
     resetAll() {
         localStorage.removeItem(this.KEYS.STORAGE_KEY);
         localStorage.removeItem(this.KEYS.FRANCHISES_KEY);
@@ -293,6 +339,7 @@ const StorageModule = {
         localStorage.removeItem(this.KEYS.PLATFORMS_KEY);
         localStorage.removeItem(this.KEYS.DEFAULTS_KEY);
         localStorage.removeItem(this.KEYS.AUTO_BACKUP_KEY);
+        localStorage.removeItem(this.KEYS.USER_WATCH_PREFS_KEY);
     }
 };
 
