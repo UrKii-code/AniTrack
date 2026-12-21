@@ -22,6 +22,10 @@ const WatchOrderDB = {
         chronological: 'Chronological Order',
         completionist: 'Completionist Order',
         alternative: 'Alternative Route',
+        reading: 'Reading Order',
+        reading_recommended: 'Recommended Reading Order',
+        reading_release: 'Reading Order (Release)',
+        reading_chronological: 'Reading Order (Chronological)',
         custom: 'Custom Personal Order'
     },
 
@@ -58,6 +62,10 @@ const WatchOrderDB = {
     MASTER_FRANCHISES: {},
     MASTER_ENTRIES: {},
     MASTER_WATCH_ORDERS: {},
+    _rawDbExtras: {},
+    _rawFranchises: {},
+    _activeSource: 'baseline', // 'baseline' | 'published' | 'local_draft'
+    _activeMeta: null,
     _customUpdates: { franchises: {}, entries: {}, watchOrders: {}, lastUpdatedDate: null },
     _initialized: false,
 
@@ -1307,8 +1315,12 @@ const WatchOrderDB = {
     getAvailableOrderTypes(franchiseId) {
         this.init();
         const orders = this.MASTER_WATCH_ORDERS[franchiseId] || {};
-        const orderKeys = ['recommended', 'broadcast', 'release', 'chronological', 'completionist', 'alternative'];
-        return orderKeys.filter(k => Array.isArray(orders[k]) && orders[k].length > 0);
+        const knownKeys = [
+            'recommended', 'broadcast', 'release', 'chronological', 'completionist', 'alternative',
+            'reading', 'reading_recommended', 'reading_release', 'reading_chronological'
+        ];
+        const extraKeys = Object.keys(orders).filter(k => !knownKeys.includes(k));
+        return [...knownKeys, ...extraKeys].filter(k => Array.isArray(orders[k]) && orders[k].length > 0);
     },
 
     getOrderedEntries(franchiseId, orderType = 'recommended') {
@@ -1323,239 +1335,284 @@ const WatchOrderDB = {
     serverStats: null,
     _serverSyncInFlight: false,
 
-    registerServerFranchise(fr) {
+    applyFullDatabase(dbPayload, sourceLabel = 'published', meta = null) {
         this.init();
-        if (!fr || !fr.id || !fr.name) return null;
-        const accent = fr.accent || '#06b6d4';
-        const secondary = fr.secondary || '#6366f1';
-        this.MASTER_FRANCHISES[fr.id] = {
-            id: fr.id,
-            name: fr.name,
-            alternativeNames: Array.isArray(fr.alternativeNames) ? fr.alternativeNames : [],
-            description: fr.description || '',
-            chiakiGroupId: fr.chiakiGroupId || null,
-            chiakiCategories: Array.isArray(fr.chiakiCategories) ? fr.chiakiCategories : [],
-            adaptationStatus: fr.adaptationStatus || '',
-            adaptationNotes: fr.adaptationNotes || '',
-            coverUrl: fr.coverUrl || '',
-            fallbackCover: fr.fallbackCover || this.makePosterURI(fr.name, accent, secondary),
-            sourceReferences: Array.isArray(fr.sourceReferences) ? fr.sourceReferences : [],
-            sourceUrl: fr.sourceUrl || '',
-            dataSource: fr.dataSource || 'chiaki',
-            verificationStatus: fr.verificationStatus || 'verified_chiaki',
-            incompleteReason: fr.incompleteReason || null,
-            lastVerifiedDate: fr.lastVerifiedDate || this.LAST_VERIFIED_DATE
-        };
+        if (!dbPayload || typeof dbPayload !== 'object' || !dbPayload.franchises) return false;
+        const rawMap = Array.isArray(dbPayload.franchises)
+            ? Object.fromEntries(dbPayload.franchises.filter(f => f && f.id).map(f => [f.id, f]))
+            : dbPayload.franchises;
 
-        const entries = Array.isArray(fr.entries) ? fr.entries : [];
-        const frList = [];
-        entries.forEach((e, idx) => {
-            if (!e || !e.entryId) return;
-            const normalizedEntry = {
-                entryId: e.entryId,
-                franchiseId: fr.id,
-                titles: e.titles || { english: e.title || 'Untitled', romanji: e.title || 'Untitled', japanese: '', alternatives: [] },
-                externalIds: {
-                    kitsu: e.externalIds?.kitsu ? String(e.externalIds.kitsu) : null,
-                    anilist: e.externalIds?.anilist ? String(e.externalIds.anilist) : null,
-                    mal: e.externalIds?.mal ? String(e.externalIds.mal) : null
-                },
-                year: e.year || null,
-                releaseDate: e.releaseDate || (e.year ? String(e.year) : ''),
-                format: e.format || 'Unknown',
-                episodes: e.episodes ?? null,
-                durationMinutes: e.durationMinutes ?? null,
-                role: e.role || 'optional',
-                relation: e.relation || '',
-                note: e.note || '',
-                watchOrderPosition: e.watchOrderPosition || (idx + 1),
-                coverUrl: e.coverUrl || '',
-                sourceUrl: e.sourceUrl || (e.externalIds?.mal ? `https://myanimelist.net/anime/${e.externalIds.mal}` : ''),
-                dataSource: e.dataSource || fr.dataSource || 'chiaki'
-            };
-            this.MASTER_ENTRIES[e.entryId] = normalizedEntry;
-            frList.push(normalizedEntry);
-            this._indexSingleEntry(normalizedEntry);
-        });
+        const { franchises: _f, ...rest } = dbPayload;
+        this._rawDbExtras = JSON.parse(JSON.stringify(rest || {}));
+        this._rawFranchises = {};
 
-        this._entriesByFranchise.set(fr.id, frList);
+        this.MASTER_FRANCHISES = {};
+        this.MASTER_ENTRIES = {};
+        this.MASTER_WATCH_ORDERS = {};
+        this._entriesByFranchise.clear();
+        this._idxByMal.clear();
+        this._idxByAnilist.clear();
+        this._idxByKitsu.clear();
+        this._idxByTitle.clear();
         this._allFranchisesCache = null;
-        this._dbVersion++;
 
-        const orders = fr.orders && typeof fr.orders === 'object' ? fr.orders : {};
-        this.MASTER_WATCH_ORDERS[fr.id] = { ...(this.MASTER_WATCH_ORDERS[fr.id] || {}) };
-        Object.entries(orders).forEach(([k, ids]) => {
-            if (Array.isArray(ids) && ids.length > 0) {
-                this.MASTER_WATCH_ORDERS[fr.id][k] = ids.filter(id => !!this.MASTER_ENTRIES[id]);
-            }
+        Object.entries(rawMap).forEach(([id, rawFr]) => {
+            if (!rawFr || typeof rawFr !== 'object') return;
+            const fr = rawFr.id ? rawFr : { ...rawFr, id };
+            this._registerRawMasterFranchise(fr);
         });
-        return this.MASTER_FRANCHISES[fr.id];
-    },
 
-    _hasBackend() {
-        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.isConfigured === 'function') {
-            return window.ApiConfig.isConfigured();
-        }
+        this._activeSource = sourceLabel || 'published';
+        this._activeMeta = meta || null;
+        this.LAST_VERIFIED_DATE = String(dbPayload.lastUpdatedAt || this.LAST_VERIFIED_DATE).slice(0, 10);
+        this.rebuildIndexes();
         return true;
     },
 
-    _apiUrl(apiPath) {
-        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.buildUrl === 'function') {
-            return window.ApiConfig.buildUrl(apiPath);
+    _registerRawMasterFranchise(rawFr) {
+        if (!rawFr || !rawFr.id || !rawFr.name) return null;
+        const cloned = JSON.parse(JSON.stringify(rawFr));
+        const id = String(cloned.id);
+        this._rawFranchises[id] = cloned;
+
+        const accent = cloned.accent || '#06b6d4';
+        const secondary = cloned.secondary || '#6366f1';
+        const fallbackCover = cloned.fallbackCover || this.makePosterURI(cloned.name, accent, secondary);
+
+        this.MASTER_FRANCHISES[id] = {
+            ...cloned,
+            id,
+            name: String(cloned.name),
+            alternativeNames: Array.isArray(cloned.alternativeNames) ? cloned.alternativeNames : [],
+            description: String(cloned.description || ''),
+            chiakiGroupId: cloned.chiakiGroupId ?? null,
+            chiakiCategories: Array.isArray(cloned.chiakiCategories) ? cloned.chiakiCategories : [],
+            adaptationStatus: String(cloned.adaptationStatus || ''),
+            adaptationNotes: String(cloned.adaptationNotes || ''),
+            accent,
+            secondary,
+            coverUrl: String(cloned.coverUrl || ''),
+            fallbackCover,
+            sourceReferences: Array.isArray(cloned.sourceReferences) ? cloned.sourceReferences : [],
+            sourceUrl: String(cloned.sourceUrl || ''),
+            dataSource: String(cloned.dataSource || 'manual'),
+            verificationStatus: String(cloned.verificationStatus || 'curated_baseline'),
+            incompleteReason: cloned.incompleteReason ?? null,
+            lastVerifiedDate: String(cloned.lastVerifiedDate || this.LAST_VERIFIED_DATE)
+        };
+        delete this.MASTER_FRANCHISES[id].entries;
+        delete this.MASTER_FRANCHISES[id].orders;
+
+        // Remove any previous entries for this franchise ID before re-adding
+        const oldEntries = this._entriesByFranchise.get(id) || [];
+        oldEntries.forEach(old => {
+            if (old?.entryId) delete this.MASTER_ENTRIES[old.entryId];
+        });
+
+        const rawEntries = Array.isArray(cloned.entries) ? cloned.entries : [];
+        const keyToId = {};
+        const frList = [];
+        rawEntries.forEach((e, idx) => {
+            if (!e || typeof e !== 'object') return;
+            const key = String(e.key || (e.entryId ? String(e.entryId).replace(`${id}::`, '') : `entry-${idx + 1}`)).trim();
+            const entryId = String(e.entryId || `${id}::${key}`).trim();
+            const eng = e.titles?.english || e.title || e.titleEnglish || 'Untitled';
+            const rom = e.titles?.romanji || e.romaji || e.titleRomanji || eng;
+            const jp = e.titles?.japanese || e.japanese || e.titleJapanese || '';
+            const alts = Array.isArray(e.titles?.alternatives)
+                ? e.titles.alternatives
+                : (Array.isArray(e.aliases) ? e.aliases : []);
+            const format = String(e.format || 'TV Series');
+            const category = e.category
+                ? (String(e.category).toLowerCase() === 'manga' ? 'manga' : 'anime')
+                : (/manga|light novel|novel|manhwa|manhua|webtoon|one-shot/i.test(format) ? 'manga' : 'anime');
+
+            const normalizedEntry = {
+                ...e,
+                id: entryId,
+                entryId,
+                franchiseId: id,
+                key,
+                category,
+                titles: {
+                    ...(e.titles && typeof e.titles === 'object' ? e.titles : {}),
+                    english: eng,
+                    romanji: rom,
+                    japanese: jp,
+                    alternatives: alts
+                },
+                titleEnglish: eng,
+                titleRomanji: rom,
+                titleJapanese: jp,
+                externalIds: {
+                    ...(e.externalIds && typeof e.externalIds === 'object' ? e.externalIds : {}),
+                    kitsu: (e.externalIds?.kitsu ?? e.kitsu) ? String(e.externalIds?.kitsu ?? e.kitsu) : null,
+                    anilist: (e.externalIds?.anilist ?? e.anilist) ? String(e.externalIds?.anilist ?? e.anilist) : null,
+                    mal: (e.externalIds?.mal ?? e.mal) ? String(e.externalIds?.mal ?? e.mal) : null
+                },
+                year: e.year !== undefined && e.year !== null && e.year !== '' ? Number(e.year) : null,
+                releaseDate: String(e.releaseDate || (e.year ? String(e.year) : '')),
+                format,
+                episodes: e.episodes !== undefined && e.episodes !== null && e.episodes !== '' ? Number(e.episodes) : (Number(e.totalProgress) || null),
+                chapters: e.chapters !== undefined && e.chapters !== null && e.chapters !== '' ? Number(e.chapters) : null,
+                totalProgress: category === 'manga'
+                    ? (Number(e.chapters) || Number(e.totalProgress) || 0)
+                    : (Number(e.episodes) || Number(e.totalProgress) || 0),
+                durationMinutes: e.durationMinutes ?? null,
+                role: ['essential', 'optional', 'recap', 'side_story'].includes(e.role) ? e.role : 'optional',
+                relation: String(e.relation || ''),
+                note: String(e.note || ''),
+                watchOrderPosition: Number(e.watchOrderPosition) || (idx + 1),
+                coverUrl: String(e.coverUrl || ''),
+                sourceUrl: String(e.sourceUrl || (e.externalIds?.mal ? `https://myanimelist.net/anime/${e.externalIds.mal}` : '')),
+                dataSource: String(e.dataSource || cloned.dataSource || 'manual')
+            };
+            this.MASTER_ENTRIES[entryId] = normalizedEntry;
+            frList.push(normalizedEntry);
+            keyToId[key] = entryId;
+            keyToId[entryId] = entryId;
+        });
+
+        this._entriesByFranchise.set(id, frList);
+
+        const nextOrders = {};
+        const rawOrders = cloned.orders && typeof cloned.orders === 'object' ? cloned.orders : {};
+        Object.entries(rawOrders).forEach(([k, ids]) => {
+            if (!Array.isArray(ids)) return;
+            const resolved = [];
+            const seen = new Set();
+            ids.forEach(ref => {
+                const rid = keyToId[String(ref)] || (this.MASTER_ENTRIES[ref] ? ref : null) || (this.MASTER_ENTRIES[`${id}::${ref}`] ? `${id}::${ref}` : null);
+                if (rid && !seen.has(rid)) {
+                    seen.add(rid);
+                    resolved.push(rid);
+                }
+            });
+            if (resolved.length > 0) nextOrders[k] = resolved;
+        });
+        if (!Object.keys(nextOrders).length && frList.length > 0) {
+            const hasAnime = frList.some(e => e.category !== 'manga');
+            const hasManga = frList.some(e => e.category === 'manga');
+            if (hasAnime) nextOrders.recommended = frList.filter(e => e.category !== 'manga').map(e => e.entryId);
+            if (hasManga) nextOrders.reading = frList.filter(e => e.category === 'manga').map(e => e.entryId);
+            if (!nextOrders.recommended && !nextOrders.reading) nextOrders.recommended = frList.map(e => e.entryId);
         }
-        return apiPath;
+        this.MASTER_WATCH_ORDERS[id] = nextOrders;
+        return this.MASTER_FRANCHISES[id];
     },
 
-    async syncStatsFromServer(force = false) {
-        if (typeof fetch !== 'function' || !this._hasBackend()) return null;
-        if (!force && this.serverStats && (Date.now() - this._statsFetchedAt < 30000)) {
-            return this.serverStats;
-        }
-        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null;
-        try {
-            const res = await fetch(this._apiUrl('/api/master/stats'), { cache: 'no-store', signal: ctrl?.signal });
-            if (!res.ok || !(res.headers.get('content-type') || '').includes('application/json')) return null;
-            this.serverStats = await res.json();
-            this._statsFetchedAt = Date.now();
-            return this.serverStats;
-        } catch {
-            return null;
-        } finally {
-            if (timer) clearTimeout(timer);
-        }
+    upsertFranchise(rawFr) {
+        this.init();
+        const saved = this._registerRawMasterFranchise(rawFr);
+        if (!saved) return null;
+        this.rebuildIndexes();
+        return saved;
     },
 
-    async syncMatchedWithServer(userEntries = [], force = false) {
-        if (typeof fetch !== 'function' || !this._hasBackend()) return { matched: 0, connected: false, changed: false };
-        const animeEntries = (Array.isArray(userEntries) ? userEntries : [])
-            .filter(e => (e.category || 'anime') === 'anime');
-        const items = animeEntries.map(e => ({
-            id: e.id,
-            malId: e.externalIds?.mal || (e.source?.provider === 'mal' ? e.source?.providerId : null),
-            anilistId: e.externalIds?.anilist || (e.source?.provider === 'anilist' ? e.source?.providerId : null),
-            kitsuId: e.externalIds?.kitsu || (e.source?.provider === 'kitsu' ? e.source?.providerId : null),
-            titles: [
-                e.titleEnglish,
-                e.titleRomanji,
-                e.titleJapanese,
-                e.title,
-                e.titles?.english,
-                e.titles?.romanji,
-                e.titles?.japanese,
-                ...(Array.isArray(e.titles?.alternatives) ? e.titles.alternatives : [])
-            ].filter(Boolean)
-        }));
-
-        // Skip redundant network round-trip if user anime signature didn't change
-        const sig = items.map(it => `${it.malId || ''}|${it.anilistId || ''}|${it.kitsuId || ''}|${it.titles[0] || ''}`).sort().join(';;');
-        const statsStale = !this.serverStats || (Date.now() - this._statsFetchedAt > 30000);
-        if (!force && sig === this._lastMatchSig && !statsStale) {
-            return { matched: 0, connected: true, changed: false };
-        }
-
-        // Cancel any previous superseded match request
-        if (this._matchAbortCtrl) {
-            try { this._matchAbortCtrl.abort(); } catch { /* ignore */ }
-        }
-        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        this._matchAbortCtrl = ctrl;
-        const timer = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null;
-
-        this._serverSyncInFlight = true;
-        try {
-            const prevStatsCount = this.serverStats?.totalFranchises ?? -1;
-            const prevStatsEntries = this.serverStats?.totalEntries ?? -1;
-            const prevVersion = this._dbVersion;
-
-            const [statsRes, matchRes] = await Promise.all([
-                statsStale || force ? fetch(this._apiUrl('/api/master/stats'), { cache: 'no-store', signal: ctrl?.signal }) : Promise.resolve(null),
-                items.length > 0 && (force || sig !== this._lastMatchSig)
-                    ? fetch(this._apiUrl('/api/master/match'), {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ items }),
-                        signal: ctrl?.signal
-                    })
-                    : Promise.resolve(null)
-            ]);
-
-            let statsChanged = false;
-            if (statsRes && statsRes.ok && (statsRes.headers.get('content-type') || '').includes('application/json')) {
-                this.serverStats = await statsRes.json();
-                this._statsFetchedAt = Date.now();
-                statsChanged = this.serverStats.totalFranchises !== prevStatsCount || this.serverStats.totalEntries !== prevStatsEntries;
-            }
-
-            let matched = 0;
-            let registeredNew = false;
-            if (matchRes && matchRes.ok) {
-                const data = await matchRes.json();
-                const list = Array.isArray(data?.matchedFranchises) ? data.matchedFranchises : [];
-                list.forEach(item => {
-                    if (item?.franchise) {
-                        const existing = this.MASTER_FRANCHISES[item.franchise.id];
-                        const existingLen = this._entriesByFranchise.get(item.franchise.id)?.length || 0;
-                        const newLen = Array.isArray(item.franchise.entries) ? item.franchise.entries.length : 0;
-                        if (!existing || existingLen !== newLen || existing.lastVerifiedDate !== item.franchise.lastVerifiedDate) {
-                            this.registerServerFranchise(item.franchise);
-                            registeredNew = true;
-                        }
-                        matched++;
-                    }
-                });
-                this._lastMatchSig = sig;
-            } else if (items.length === 0) {
-                this._lastMatchSig = '';
-            }
-
-            const changed = statsChanged || registeredNew || this._dbVersion !== prevVersion;
-            return { matched, connected: !!(statsRes ? statsRes.ok : this.serverStats), changed };
-        } catch (err) {
-            if (err && err.name === 'AbortError') return { matched: 0, connected: false, changed: false, aborted: true };
-            return { matched: 0, connected: false, changed: false };
-        } finally {
-            if (timer) clearTimeout(timer);
-            if (this._matchAbortCtrl === ctrl) this._matchAbortCtrl = null;
-            this._serverSyncInFlight = false;
-        }
+    deleteFranchise(franchiseId) {
+        this.init();
+        const id = String(franchiseId || '');
+        if (!id || !this.MASTER_FRANCHISES[id]) return false;
+        const oldEntries = this._entriesByFranchise.get(id) || [];
+        oldEntries.forEach(e => {
+            if (e?.entryId) delete this.MASTER_ENTRIES[e.entryId];
+        });
+        delete this.MASTER_FRANCHISES[id];
+        delete this.MASTER_WATCH_ORDERS[id];
+        delete this._rawFranchises[id];
+        this._entriesByFranchise.delete(id);
+        this.rebuildIndexes();
+        return true;
     },
 
-    async fetchFranchiseDetail(franchiseId) {
-        if (typeof fetch !== 'function' || !franchiseId || !this._hasBackend()) return null;
-        const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
-        const timer = ctrl ? setTimeout(() => ctrl.abort(), 10000) : null;
-        try {
-            const res = await fetch(this._apiUrl(`/api/master/franchises/${encodeURIComponent(franchiseId)}`), { cache: 'no-store', signal: ctrl?.signal });
-            if (!res.ok || !(res.headers.get('content-type') || '').includes('application/json')) return null;
-            const fr = await res.json();
-            return this.registerServerFranchise(fr);
-        } catch {
-            return null;
-        } finally {
-            if (timer) clearTimeout(timer);
-        }
+    exportFullDatabaseJSON() {
+        this.init();
+        const franchises = {};
+        Object.keys(this.MASTER_FRANCHISES).forEach(id => {
+            const fr = this.MASTER_FRANCHISES[id];
+            const rawFr = this._rawFranchises[id] ? JSON.parse(JSON.stringify(this._rawFranchises[id])) : {};
+            const entries = (this.getAllEntriesForFranchise(id) || []).map((e, idx) => {
+                const { id: _ignoredId, titleEnglish: _te, titleRomanji: _tr, titleJapanese: _tj, totalProgress: _tp, ...cleanEntry } = e;
+                return {
+                    ...cleanEntry,
+                    entryId: e.entryId,
+                    franchiseId: id,
+                    key: e.key || String(e.entryId).replace(`${id}::`, ''),
+                    watchOrderPosition: e.watchOrderPosition || (idx + 1)
+                };
+            });
+            const orders = {};
+            Object.entries(this.MASTER_WATCH_ORDERS[id] || {}).forEach(([k, ids]) => {
+                if (Array.isArray(ids) && ids.length > 0) orders[k] = [...ids];
+            });
+            franchises[id] = {
+                ...rawFr,
+                ...fr,
+                id,
+                name: fr.name,
+                entries,
+                orders
+            };
+        });
+        return {
+            ...(this._rawDbExtras || {}),
+            schemaVersion: 3,
+            lastUpdatedAt: new Date().toISOString(),
+            franchises
+        };
+    },
+
+    // Kept as harmless alias for compatibility
+    registerServerFranchise(fr) {
+        return this.upsertFranchise(fr);
+    },
+
+    // Static-first build: backend API sync is disabled so zero unnecessary /api/ requests occur
+    async syncStatsFromServer() {
+        return null;
+    },
+
+    async syncMatchedWithServer() {
+        return { matched: 0, connected: false, changed: false };
+    },
+
+    async fetchFranchiseDetail() {
+        return null;
     },
 
     getStats() {
         this.init();
-        if (this.serverStats && typeof this.serverStats.totalFranchises === 'number') {
-            return {
-                franchises: this.serverStats.totalFranchises,
-                entries: this.serverStats.totalEntries,
-                lastUpdated: (this.serverStats.lastUpdatedAt || this.LAST_VERIFIED_DATE).slice(0, 10),
-                verifiedChiaki: this.serverStats.verifiedChiaki || 0,
-                curatedBaseline: this.serverStats.curatedBaseline || 0,
-                incompleteCount: this.serverStats.incompleteCount || 0,
-                entriesWithMalId: this.serverStats.entriesWithMalId || 0,
-                sourceLimitation: this.serverStats.sourceLimitation || '',
-                serverConnected: true
-            };
-        }
-        const franchises = Object.keys(this.MASTER_FRANCHISES).length;
+        const list = this.getAllFranchises();
+        const franchises = list.length;
         const entries = Object.keys(this.MASTER_ENTRIES).length;
-        const lastUpdated = this._customUpdates?.lastUpdatedDate || this.LAST_VERIFIED_DATE;
-        return { franchises, entries, lastUpdated, serverConnected: false };
+        let verifiedChiaki = 0;
+        let curatedBaseline = 0;
+        let incompleteCount = 0;
+        let entriesWithMalId = 0;
+        for (let i = 0; i < list.length; i++) {
+            const vs = list[i].verificationStatus;
+            if (vs === 'verified_chiaki') verifiedChiaki++;
+            else if (vs === 'curated_baseline') curatedBaseline++;
+            else if (vs === 'incomplete') incompleteCount++;
+        }
+        const allEntries = Object.values(this.MASTER_ENTRIES);
+        for (let i = 0; i < allEntries.length; i++) {
+            if (allEntries[i]?.externalIds?.mal) entriesWithMalId++;
+        }
+        const lastUpdated = this._activeMeta?.savedAt
+            ? String(this._activeMeta.savedAt).slice(0, 10)
+            : (this._rawDbExtras?.lastUpdatedAt ? String(this._rawDbExtras.lastUpdatedAt).slice(0, 10) : (this._customUpdates?.lastUpdatedDate || this.LAST_VERIFIED_DATE));
+        return {
+            franchises,
+            entries,
+            lastUpdated,
+            verifiedChiaki,
+            curatedBaseline,
+            incompleteCount,
+            entriesWithMalId,
+            activeSource: this._activeSource,
+            serverConnected: false
+        };
     }
 };
 

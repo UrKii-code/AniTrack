@@ -1,97 +1,65 @@
 /**
- * AniTrack - Master Database Browser & Admin Franchise Import Manager (js/importer-ui.js)
+ * AniTrack - Local Master Franchise Database Browser & Admin Editor (js/importer-ui.js)
  *
- * Security & Performance Design:
- * - Never downloads the entire master database into the browser; uses paginated server queries.
- * - Admin session Bearer token is held strictly in JS memory (never persisted in localStorage/sessionStorage).
- * - All mutating bulk import routes are verified server-side.
- * - All external titles, URLs, and log strings are escaped or scheme-validated.
+ * 100% Static / GitHub Pages compatible:
+ * - Zero backend API calls, zero login/passwords, zero secrets or GitHub tokens.
+ * - Uses MasterDBStore (IndexedDB with localStorage fallback) to keep Local Admin Drafts
+ *   completely separate from the read-only Published Master Database (./data/anitrack-master-database.json)
+ *   and completely separate from personal user library/progress data.
  */
 
 const ImporterUI = {
     activeTab: 'browse', // 'browse' | 'admin'
-    adminToken: null, // In-memory only!
-    authStatus: { configured: false, mode: 'needs_setup', authenticated: false, expiresAt: null },
-    authError: '',
-    BACKEND_UNAVAILABLE_MSG: 'Admin backend is unavailable. Please check the server connection.',
-    apiUrl(apiPath) {
-        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.buildUrl === 'function') {
-            return window.ApiConfig.buildUrl(apiPath);
-        }
-        return apiPath;
-    },
-    isBackendConfigured() {
-        if (typeof window !== 'undefined' && window.ApiConfig && typeof window.ApiConfig.isConfigured === 'function') {
-            return window.ApiConfig.isConfigured();
-        }
-        return true;
-    },
+    workingDb: null,     // Complete schemaVersion 3 draft object edited in Admin Editor
+    dbSource: 'baseline', // 'baseline' | 'published' | 'local_draft'
+    savedMeta: null,
+    hasUnsavedEdits: false,
+    hasUnpublishedChanges: false,
+    editingFranchiseId: null,
+    editingFranchise: null,
+    editingOrderKey: 'recommended',
+    editingEntryIndex: -1, // -1 = adding new, >=0 = editing existing
+    showEntryForm: false,
+    pendingImport: null,   // { fileName, validation, rawText }
+    showBackupsDrawer: false,
+    backupsList: [],
+
     browseState: {
         page: 1,
         limit: 24,
         q: '',
         source: '',
         verification: '',
-        total: 0,
-        totalPages: 1,
-        items: [],
-        loading: false,
         searchTimer: null
     },
-    dashboard: null,
-    pollTimer: null,
-    serverStats: null,
-    _busyActions: new Set(),
-    _browseAbort: null,
-    _fetchTimeoutMs: 15000,
-
-    async fetchWithTimeout(url, options = {}, timeoutMs = null) {
-        const ms = timeoutMs || this._fetchTimeoutMs;
-        const ownController = new AbortController();
-        const externalSignal = options.signal || null;
-        let timedOut = false;
-
-        const onExternalAbort = () => ownController.abort();
-        if (externalSignal) {
-            if (externalSignal.aborted) {
-                ownController.abort();
-            } else {
-                externalSignal.addEventListener('abort', onExternalAbort, { once: true });
-            }
-        }
-
-        const timer = setTimeout(() => {
-            timedOut = true;
-            ownController.abort();
-        }, ms);
-
-        try {
-            return await fetch(url, { ...options, signal: ownController.signal });
-        } catch (err) {
-            if (timedOut) {
-                throw new Error('Request timed out. Please try again.');
-            }
-            throw err;
-        } finally {
-            clearTimeout(timer);
-            if (externalSignal) {
-                externalSignal.removeEventListener('abort', onExternalAbort);
-            }
-        }
+    adminState: {
+        q: '',
+        page: 1,
+        limit: 20,
+        searchTimer: null
     },
 
-    async runGuarded(key, fn) {
-        if (this._busyActions.has(key)) return;
-        this._busyActions.add(key);
-        try {
-            return await fn();
-        } finally {
-            this._busyActions.delete(key);
-        }
-    },
+    ORDER_KEYS: [
+        'recommended',
+        'broadcast',
+        'release',
+        'chronological',
+        'completionist',
+        'alternative',
+        'reading',
+        'reading_recommended',
+        'reading_release',
+        'reading_chronological'
+    ],
+
+    ENTRY_FORMATS: [
+        'TV Series', 'TV', 'Season', 'Movie', 'OVA', 'ONA', 'Special', 'TV Special',
+        'Recap Episode', 'Recap Movie', 'Spin-off', 'CM',
+        'Manga', 'Light Novel', 'Novel', 'One-shot', 'Manhwa', 'Manhua', 'Webtoon'
+    ],
 
     esc(str) {
-        if (window.UIModule && typeof UIModule.escapeHTML === 'function') {
+        if (typeof window !== 'undefined' && window.UIModule && typeof UIModule.escapeHTML === 'function') {
             return UIModule.escapeHTML(String(str ?? ''));
         }
         return String(str ?? '')
@@ -107,74 +75,174 @@ const ImporterUI = {
         return /^https?:\/\//i.test(s) ? s : '';
     },
 
-    authHeaders(extra = {}) {
-        const h = { ...extra };
-        if (this.adminToken) {
-            h.Authorization = `Bearer ${this.adminToken}`;
-        }
-        return h;
-    },
-
     toast(msg, type = 'info') {
-        if (window.app && typeof app.showToast === 'function') {
+        if (typeof window !== 'undefined' && window.app && typeof app.showToast === 'function') {
             app.showToast(msg, type);
         }
     },
 
-    open(initialTab = 'browse') {
-        this.activeTab = initialTab;
-        this.renderChrome();
-        this.fetchBrowsePage(1);
-        this.checkAuthStatus();
+    slugify(str) {
+        const base = String(str || '')
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, '-')
+            .replace(/^-+|-+$/g, '')
+            .slice(0, 48);
+        return base || `franchise-${Date.now().toString(36)}`;
+    },
+
+    _clone(obj) {
+        if (window.MasterDBStore?.clone) return MasterDBStore.clone(obj);
+        return JSON.parse(JSON.stringify(obj));
+    },
+
+    _getCounts(db) {
+        if (window.MasterDBStore?.countRecords) return MasterDBStore.countRecords(db);
+        const list = Object.values(db?.franchises || {});
+        const entries = list.reduce((s, f) => s + (Array.isArray(f?.entries) ? f.entries.length : 0), 0);
+        return { franchises: list.length, entries };
+    },
+
+    _updateUnpublishedFlag() {
+        if (!this.workingDb || !window.MasterDBStore) {
+            this.hasUnpublishedChanges = this.hasUnsavedEdits;
+            return;
+        }
+        const pubFp = MasterDBStore.getPublishedFingerprint();
+        const curFp = MasterDBStore.computeFingerprint(this.workingDb);
+        this.hasUnpublishedChanges = this.hasUnsavedEdits || (pubFp ? curFp !== pubFp : this.dbSource === 'local_draft');
+    },
+
+    _ensureWorkingDb() {
+        if (this.workingDb && this.workingDb.franchises) return this.workingDb;
+        if (window.WatchOrderDB && typeof WatchOrderDB.exportFullDatabaseJSON === 'function') {
+            this.workingDb = WatchOrderDB.exportFullDatabaseJSON();
+            this.dbSource = WatchOrderDB._activeSource || 'baseline';
+            this.savedMeta = WatchOrderDB._activeMeta || null;
+        } else {
+            this.workingDb = { schemaVersion: 3, lastUpdatedAt: new Date().toISOString(), franchises: {} };
+        }
+        this._updateUnpublishedFlag();
+        return this.workingDb;
+    },
+
+    _applyWorkingDbToApp() {
+        if (!this.workingDb || !window.WatchOrderDB) return;
+        const source = this.dbSource === 'local_draft' ? 'local_draft' : (this.hasUnpublishedChanges ? 'local_draft' : 'published');
+        WatchOrderDB.applyFullDatabase(this.workingDb, source, this.savedMeta);
+        if (window.FranchiseModule && typeof FranchiseModule.invalidateCache === 'function') {
+            FranchiseModule.invalidateCache();
+        }
+        if (window.app) {
+            if (typeof app.checkFranchiseActivationChanges === 'function') {
+                app.checkFranchiseActivationChanges(false);
+            }
+            if (typeof app.renderStats === 'function') app.renderStats();
+            if (app.activeCategory === 'franchise' && typeof app.renderGrid === 'function') app.renderGrid();
+        }
+    },
+
+    async open(tab = 'browse') {
         if (window.app) app.openModal('master-db-modal');
+        await this.syncFromStoreIfNeeded();
+        this.switchTab(tab || 'browse');
     },
 
     onClose() {
-        this.stopPolling();
+        if (this.browseState.searchTimer) clearTimeout(this.browseState.searchTimer);
+        if (this.adminState.searchTimer) clearTimeout(this.adminState.searchTimer);
+    },
+
+    async syncFromStoreIfNeeded() {
+        // Never overwrite unsaved in-memory edits when re-opening the modal
+        if (this.hasUnsavedEdits && this.workingDb) {
+            this._updateUnpublishedFlag();
+            return;
+        }
+        if (!window.MasterDBStore) {
+            this._ensureWorkingDb();
+            return;
+        }
+        const draftRes = await MasterDBStore.loadLocalDraft();
+        if (draftRes.exists && draftRes.data) {
+            this.workingDb = this._clone(draftRes.data);
+            this.dbSource = 'local_draft';
+            this.savedMeta = draftRes.meta || null;
+            this.hasUnsavedEdits = false;
+        } else {
+            const pubRes = await MasterDBStore.loadPublishedDatabase(false);
+            if (pubRes.ok && pubRes.data) {
+                this.workingDb = this._clone(pubRes.data);
+                this.dbSource = 'published';
+                this.savedMeta = null;
+                this.hasUnsavedEdits = false;
+            } else {
+                this._ensureWorkingDb();
+            }
+        }
+        this._updateUnpublishedFlag();
     },
 
     switchTab(tab) {
         this.activeTab = tab === 'admin' ? 'admin' : 'browse';
-        this.renderChrome();
-        if (this.activeTab === 'browse') {
-            this.stopPolling();
-            this.fetchBrowsePage(this.browseState.page);
-        } else {
-            this.checkAuthStatus().then(() => {
-                if (this.authStatus.authenticated) this.fetchAdminDashboard();
-            });
-        }
-    },
-
-    renderChrome() {
         const browseBtn = document.getElementById('master-tab-browse');
         const adminBtn = document.getElementById('master-tab-admin');
         const browsePanel = document.getElementById('master-panel-browse');
         const adminPanel = document.getElementById('master-panel-admin');
-        if (!browseBtn || !adminBtn || !browsePanel || !adminPanel) return;
 
+        const activeCls = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-cyber-cyan text-slate-950 cursor-pointer';
+        const idleCls = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-950 text-slate-400 hover:text-white border border-slate-800 cursor-pointer';
+
+        if (browseBtn) browseBtn.className = this.activeTab === 'browse' ? activeCls : idleCls;
+        if (adminBtn) adminBtn.className = this.activeTab === 'admin' ? activeCls : idleCls;
+        if (browsePanel) browsePanel.classList.toggle('hidden', this.activeTab !== 'browse');
+        if (adminPanel) adminPanel.classList.toggle('hidden', this.activeTab !== 'admin');
+
+        this.renderStatsBar();
         if (this.activeTab === 'browse') {
-            browseBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-cyber-cyan text-slate-950 transition-colors';
-            adminBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-950 text-slate-400 hover:text-white border border-slate-800 transition-colors';
-            browsePanel.classList.remove('hidden');
-            adminPanel.classList.add('hidden');
+            this.renderBrowse();
         } else {
-            adminBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-500 text-white transition-colors';
-            browseBtn.className = 'px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-950 text-slate-400 hover:text-white border border-slate-800 transition-colors';
-            adminPanel.classList.remove('hidden');
-            browsePanel.classList.add('hidden');
+            this.renderAdminPanel();
         }
     },
 
+    renderStatsBar() {
+        const statsEl = document.getElementById('master-db-stats-bar');
+        if (!statsEl) return;
+        const db = this._ensureWorkingDb();
+        const counts = this._getCounts(db);
+        const frList = Object.values(db.franchises || {});
+        const verifiedChiaki = frList.filter(f => f.verificationStatus === 'verified_chiaki').length;
+        const curated = frList.filter(f => f.verificationStatus === 'curated_baseline').length;
+
+        const isDraft = this.dbSource === 'local_draft' || this.hasUnpublishedChanges;
+        const statusBadge = this.hasUnsavedEdits
+            ? `<span class="px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold text-[11px]"><i class="fa-solid fa-circle-exclamation mr-1"></i>Unsaved Changes</span>`
+            : isDraft
+                ? `<span class="px-2.5 py-1 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/40 font-bold text-[11px]"><i class="fa-solid fa-pen-to-square mr-1"></i>Local Draft${this.hasUnpublishedChanges ? ' • Unpublished Changes' : ''}</span>`
+                : `<span class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 font-bold text-[11px]"><i class="fa-solid fa-globe mr-1"></i>Published Database</span>`;
+
+        const savedBadge = this.savedMeta?.savedAt && !this.hasUnsavedEdits
+            ? `<span class="px-2 py-1 rounded-lg bg-slate-800/90 text-slate-300 border border-slate-700 text-[10px]">Saved Locally: ${this.esc(new Date(this.savedMeta.savedAt).toLocaleString())}</span>`
+            : '';
+
+        statsEl.innerHTML = `
+            <span class="px-2.5 py-1 rounded-lg bg-cyber-cyan/15 text-cyber-cyan border border-cyber-cyan/30 font-bold text-[11px]">${counts.franchises.toLocaleString()} Franchises</span>
+            <span class="px-2.5 py-1 rounded-lg bg-brand-500/15 text-brand-300 border border-brand-500/30 font-bold text-[11px]">${counts.entries.toLocaleString()} Entries</span>
+            ${curated ? `<span class="px-2 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-[10px]">${curated} Curated</span>` : ''}
+            ${verifiedChiaki ? `<span class="px-2 py-1 rounded-lg bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 text-[10px]">${verifiedChiaki} Chiaki</span>` : ''}
+            ${statusBadge}
+            ${savedBadge}
+        `;
+    },
+
     // =====================================================
-    // BROWSE TAB (Paginated Server Master DB)
+    // BROWSE TAB (read-only local search & pagination)
     // =====================================================
-    onBrowseSearch(value) {
-        this.browseState.q = String(value || '');
+    onBrowseSearch(val) {
+        this.browseState.q = String(val || '').trim();
+        this.browseState.page = 1;
         if (this.browseState.searchTimer) clearTimeout(this.browseState.searchTimer);
-        this.browseState.searchTimer = setTimeout(() => {
-            this.fetchBrowsePage(1);
-        }, 250);
+        this.browseState.searchTimer = setTimeout(() => this.renderBrowse(), 180);
     },
 
     onBrowseFilterChange() {
@@ -182,916 +250,1052 @@ const ImporterUI = {
         const verEl = document.getElementById('master-browse-verification');
         this.browseState.source = srcEl ? srcEl.value : '';
         this.browseState.verification = verEl ? verEl.value : '';
-        this.fetchBrowsePage(1);
+        this.browseState.page = 1;
+        this.renderBrowse();
     },
 
-    async fetchBrowsePage(page = 1) {
-        if (this._browseAbort) {
-            try { this._browseAbort.abort(); } catch { /* ignore */ }
-        }
-        const controller = new AbortController();
-        this._browseAbort = controller;
+    goToBrowsePage(page) {
+        this.browseState.page = Math.max(1, Number(page) || 1);
+        this.renderBrowse();
+    },
 
-        this.browseState.page = Math.max(1, page);
-        this.browseState.loading = true;
+    _filterFranchises(q, source = '', verification = '') {
+        const db = this._ensureWorkingDb();
+        const needle = String(q || '').toLowerCase().trim();
+        const all = Object.values(db.franchises || {}).filter(f => f && f.id && f.name);
+
+        const filtered = all.filter(fr => {
+            if (source && String(fr.dataSource || '') !== source) return false;
+            if (verification && String(fr.verificationStatus || '') !== verification) return false;
+            if (!needle) return true;
+            if (String(fr.name || '').toLowerCase().includes(needle)) return true;
+            if (String(fr.id || '').toLowerCase().includes(needle)) return true;
+            if (String(fr.chiakiGroupId || '').toLowerCase().includes(needle)) return true;
+            if (Array.isArray(fr.alternativeNames) && fr.alternativeNames.some(a => String(a || '').toLowerCase().includes(needle))) return true;
+            if (Array.isArray(fr.entries) && fr.entries.some(e =>
+                String(e?.titles?.english || '').toLowerCase().includes(needle) ||
+                String(e?.titles?.romanji || '').toLowerCase().includes(needle) ||
+                String(e?.externalIds?.mal || '').includes(needle) ||
+                String(e?.externalIds?.anilist || '').includes(needle) ||
+                String(e?.externalIds?.kitsu || '').includes(needle)
+            )) return true;
+            return false;
+        });
+
+        return filtered.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    },
+
+    renderBrowse() {
         const listEl = document.getElementById('master-db-franchise-list');
-        if (listEl) {
-            listEl.innerHTML = `<div class="p-6 text-center text-xs text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-2 text-cyber-cyan"></i>Loading franchises from Master DB...</div>`;
-        }
-
-        try {
-            const params = new URLSearchParams({
-                page: String(this.browseState.page),
-                limit: String(this.browseState.limit),
-                q: this.browseState.q,
-                source: this.browseState.source,
-                verification: this.browseState.verification
-            });
-            if (!this.isBackendConfigured()) {
-                throw new Error(this.BACKEND_UNAVAILABLE_MSG);
-            }
-            const [statsRes, listRes] = await Promise.all([
-                this.fetchWithTimeout(this.apiUrl('/api/master/stats'), { cache: 'no-store', signal: controller.signal }, 10000),
-                this.fetchWithTimeout(this.apiUrl(`/api/master/franchises?${params.toString()}`), { cache: 'no-store', signal: controller.signal }, 12000)
-            ]);
-            if (controller.signal.aborted) return;
-            if (statsRes.ok) {
-                this.serverStats = await statsRes.json();
-                if (window.WatchOrderDB) WatchOrderDB.serverStats = this.serverStats;
-                this.renderStatsBar();
-            }
-            if (!listRes.ok) throw new Error('Server master DB unavailable.');
-            const data = await listRes.json();
-            if (controller.signal.aborted) return;
-            this.browseState.page = data.page;
-            this.browseState.total = data.total;
-            this.browseState.totalPages = data.totalPages;
-            this.browseState.items = Array.isArray(data.items) ? data.items : [];
-            this.renderBrowseList();
-        } catch (err) {
-            if (controller.signal.aborted || (err && err.name === 'AbortError' && this._browseAbort !== controller)) {
-                return;
-            }
-            // Offline fallback to curated local baseline
-            if (window.WatchOrderDB) {
-                const local = WatchOrderDB.getAllFranchises();
-                const q = this.browseState.q.toLowerCase().trim();
-                const filtered = q ? local.filter(f => f.name.toLowerCase().includes(q)) : local;
-                this.browseState.total = filtered.length;
-                this.browseState.totalPages = 1;
-                this.browseState.items = filtered.map(fr => ({
-                    id: fr.id,
-                    name: fr.name,
-                    chiakiGroupId: null,
-                    entryCount: WatchOrderDB.getAllEntriesForFranchise(fr.id).length,
-                    orderTypes: WatchOrderDB.getAvailableOrderTypes(fr.id),
-                    dataSource: 'curated',
-                    verificationStatus: 'curated_baseline',
-                    incompleteReason: null,
-                    lastVerifiedDate: fr.lastVerifiedDate,
-                    sourceUrl: ''
-                }));
-                this.renderStatsBar();
-                this.renderBrowseList(true);
-            }
-        } finally {
-            if (this._browseAbort === controller) {
-                this._browseAbort = null;
-                this.browseState.loading = false;
-            }
-        }
-    },
-
-    renderStatsBar() {
-        const statsEl = document.getElementById('master-db-stats-bar');
-        if (!statsEl) return;
-        const s = this.serverStats;
-        if (s) {
-            const kb = Math.max(1, Math.round((s.storageBytes || 0) / 1024));
-            statsEl.innerHTML = `
-                <span class="px-2.5 py-1 rounded-lg bg-cyber-cyan/15 text-cyber-cyan border border-cyber-cyan/30 font-bold text-xs">${s.totalFranchises.toLocaleString()} Franchises (Unlimited)</span>
-                <span class="px-2.5 py-1 rounded-lg bg-brand-500/15 text-brand-300 border border-brand-500/30 font-bold text-xs">${s.totalEntries.toLocaleString()} Entries</span>
-                <span class="px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-semibold text-xs">${s.verifiedChiaki || 0} Chiaki Verified</span>
-                <span class="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 border border-slate-700 text-xs">${(s.entriesWithMalId || 0).toLocaleString()} MAL IDs · ${kb} KB</span>
-                ${s.incompleteCount ? `<span class="px-2.5 py-1 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/30 text-xs">${s.incompleteCount} Incomplete</span>` : ''}
-            `;
-        } else if (window.WatchOrderDB) {
-            const ls = WatchOrderDB.getStats();
-            statsEl.innerHTML = `
-                <span class="px-2.5 py-1 rounded-lg bg-cyber-cyan/15 text-cyber-cyan border border-cyber-cyan/30 font-bold text-xs">${ls.franchises} Local Fallback Franchises</span>
-                <span class="px-2.5 py-1 rounded-lg bg-brand-500/15 text-brand-300 border border-brand-500/30 font-bold text-xs">${ls.entries} Entries</span>
-            `;
-        }
-    },
-
-    renderBrowseList(isOffline = false) {
-        const listEl = document.getElementById('master-db-franchise-list');
-        const pagerEl = document.getElementById('master-browse-pagination');
+        const pagEl = document.getElementById('master-browse-pagination');
         if (!listEl) return;
 
+        const filtered = this._filterFranchises(this.browseState.q, this.browseState.source, this.browseState.verification);
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / this.browseState.limit));
+        if (this.browseState.page > totalPages) this.browseState.page = totalPages;
+        const start = (this.browseState.page - 1) * this.browseState.limit;
+        const items = filtered.slice(start, start + this.browseState.limit);
+
         const activeIds = new Set(
-            window.app && window.FranchiseModule
+            window.FranchiseModule && window.app
                 ? FranchiseModule.getActiveMasterFranchises(app.entries, app.watchOrderPrefs).map(x => x.id)
                 : []
         );
 
-        if (this.browseState.items.length === 0) {
-            listEl.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">No franchises match your search filter.</div>`;
+        if (items.length === 0) {
+            listEl.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">No franchises match your current filters.</div>`;
         } else {
-            listEl.innerHTML = (isOffline ? `<div class="p-2.5 mb-2 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-300">Showing offline baseline cache (server Master DB unreachable).</div>` : '')
-                + this.browseState.items.map(fr => {
-                    const isActive = activeIds.has(fr.id);
-                    const badge = fr.verificationStatus === 'verified_chiaki'
-                        ? { lbl: 'Chiaki Verified', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' }
-                        : fr.verificationStatus === 'incomplete'
-                            ? { lbl: 'Incomplete', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' }
-                            : fr.verificationStatus === 'manual_import'
-                                ? { lbl: 'Imported', cls: 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30' }
-                                : { lbl: 'Curated', cls: 'bg-cyan-500/15 text-cyber-cyan border-cyan-500/30' };
-                    const safeSrc = this.safeUrl(fr.sourceUrl);
-                    return `
-                        <div class="bg-slate-950/85 border ${isActive ? 'border-emerald-500/35' : 'border-slate-800'} rounded-xl p-3 flex items-center justify-between gap-3">
-                            <div class="min-w-0 flex-1">
-                                <div class="flex flex-wrap items-center gap-1.5">
-                                    <span class="text-xs font-bold text-white break-words">${this.esc(fr.name)}</span>
-                                    <span class="px-1.5 py-0.5 rounded text-[9px] font-bold border ${badge.cls}">${badge.lbl}</span>
-                                    ${fr.chiakiGroupId ? `<span class="px-1.5 py-0.5 rounded text-[9px] bg-slate-900 text-slate-300 border border-slate-700">#${this.esc(fr.chiakiGroupId)}</span>` : ''}
-                                    <span class="px-1.5 py-0.5 rounded text-[9px] font-semibold border ${isActive ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-slate-900 text-slate-400 border-slate-800'}">${isActive ? 'Synced' : 'Hidden'}</span>
-                                </div>
-                                <p class="text-[10px] text-slate-400 mt-0.5 truncate">
-                                    ${fr.entryCount} entries · Orders: ${this.esc((fr.orderTypes || []).join(', '))}
-                                    ${safeSrc ? ` · <a href="${this.esc(safeSrc)}" target="_blank" rel="noopener noreferrer" class="text-cyber-cyan hover:underline">Source</a>` : ''}
-                                </p>
+            listEl.innerHTML = items.map(fr => {
+                const isActive = activeIds.has(fr.id);
+                const entries = Array.isArray(fr.entries) ? fr.entries : [];
+                const animeCount = entries.filter(e => e.category !== 'manga').length;
+                const mangaCount = entries.filter(e => e.category === 'manga').length;
+                const orderLabels = Object.keys(fr.orders || {})
+                    .filter(k => Array.isArray(fr.orders[k]) && fr.orders[k].length > 0)
+                    .map(k => (window.WatchOrderDB?.ORDER_TYPE_LABELS?.[k] || k).replace(' Order', ''))
+                    .join(', ');
+                const srcUrl = this.safeUrl(fr.sourceUrl || fr.sourceReferences?.[0]?.url || '');
+                const badge = fr.verificationStatus === 'verified_chiaki'
+                    ? `<span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-indigo-500/15 text-indigo-300 border border-indigo-500/30">Chiaki</span>`
+                    : fr.verificationStatus === 'curated_baseline'
+                        ? `<span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-cyan-500/15 text-cyber-cyan border border-cyan-500/30">Curated</span>`
+                        : `<span class="px-1.5 py-0.5 rounded text-[9px] font-bold bg-slate-800 text-slate-300 border border-slate-700">${this.esc(fr.verificationStatus || 'Local')}</span>`;
+
+                return `
+                    <div class="bg-slate-950/85 border ${isActive ? 'border-emerald-500/35' : 'border-slate-800'} rounded-xl p-3 flex items-center justify-between gap-3">
+                        <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-1.5">
+                                <span class="text-xs font-bold text-white">${this.esc(fr.name)}</span>
+                                ${badge}
+                                <span class="px-1.5 py-0.5 rounded text-[9px] font-bold border ${isActive ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' : 'bg-slate-800 text-slate-400 border-slate-700'}">${isActive ? 'Active (Synced)' : 'Stored (Hidden)'}</span>
                             </div>
-                            <div class="flex items-center gap-1.5 shrink-0">
-                                <button type="button" onclick="ImporterUI.previewFranchise('${this.esc(fr.id)}')" class="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-cyber-cyan/15 hover:bg-cyber-cyan/25 text-cyber-cyan border border-cyber-cyan/30">Open</button>
-                                ${this.authStatus.authenticated ? `<button type="button" onclick="ImporterUI.deleteFranchise('${this.esc(fr.id)}')" class="px-2 py-1 rounded-lg text-[10px] font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30" title="Delete from Master DB"><i class="fa-solid fa-trash"></i></button>` : ''}
-                            </div>
+                            <p class="text-[10px] text-slate-400 mt-0.5 truncate">
+                                ${entries.length} entries${animeCount ? ` (${animeCount} anime` : ''}${mangaCount ? `${animeCount ? ', ' : ' ('}${mangaCount} manga` : ''}${(animeCount || mangaCount) ? ')' : ''}
+                                ${orderLabels ? ` · Orders: ${this.esc(orderLabels)}` : ''}
+                            </p>
                         </div>
-                    `;
-                }).join('');
+                        <div class="flex items-center gap-1.5 shrink-0">
+                            ${srcUrl ? `<a href="${this.esc(srcUrl)}" target="_blank" rel="noopener noreferrer" class="px-2 py-1 rounded-lg text-[10px] text-slate-300 hover:text-white bg-slate-900 border border-slate-800" title="Source"><i class="fa-solid fa-arrow-up-right-from-square"></i></a>` : ''}
+                            ${isActive ? `<button type="button" onclick="app.closeModal('master-db-modal'); app.setCategory('franchise'); app.openFranchiseDetail('${this.esc(fr.id)}');" class="px-2.5 py-1 rounded-lg text-[10px] font-bold bg-cyber-cyan/15 hover:bg-cyber-cyan/25 text-cyber-cyan border border-cyber-cyan/30 cursor-pointer">Open</button>` : ''}
+                        </div>
+                    </div>
+                `;
+            }).join('');
         }
 
-        if (pagerEl) {
-            const p = this.browseState.page;
-            const tp = this.browseState.totalPages;
-            pagerEl.innerHTML = `
-                <span class="text-[11px] text-slate-400">Page ${p} of ${tp} (${this.browseState.total.toLocaleString()} total)</span>
+        if (pagEl) {
+            pagEl.innerHTML = `
+                <span class="text-[11px] text-slate-400">${total} franchise${total === 1 ? '' : 's'} · Page ${this.browseState.page} of ${totalPages}</span>
                 <div class="flex items-center gap-1.5">
-                    <button type="button" ${p <= 1 ? 'disabled' : ''} onclick="ImporterUI.fetchBrowsePage(${p - 1})" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 border border-slate-800 text-slate-200 disabled:opacity-40">Prev</button>
-                    <button type="button" ${p >= tp ? 'disabled' : ''} onclick="ImporterUI.fetchBrowsePage(${p + 1})" class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 border border-slate-800 text-slate-200 disabled:opacity-40">Next</button>
+                    <button type="button" onclick="ImporterUI.goToBrowsePage(${this.browseState.page - 1})" ${this.browseState.page <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 border border-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer">Prev</button>
+                    <button type="button" onclick="ImporterUI.goToBrowsePage(${this.browseState.page + 1})" ${this.browseState.page >= totalPages ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-slate-900 border border-slate-800 text-slate-300 disabled:opacity-40 cursor-pointer">Next</button>
                 </div>
             `;
         }
     },
 
-    async previewFranchise(id) {
-        if (!window.WatchOrderDB || !window.app) return;
-        const fr = await WatchOrderDB.fetchFranchiseDetail(id);
-        if (!fr && !WatchOrderDB.getFranchiseById(id)) {
-            this.toast('Could not load franchise detail.', 'error');
-            return;
-        }
-        app.closeModal('master-db-modal');
-        app.setCategory('franchise');
-        app.openFranchiseDetail(id);
+    // =====================================================
+    // ADMIN EDITOR TAB (local draft editing, no backend!)
+    // =====================================================
+    onAdminSearch(val) {
+        this.adminState.q = String(val || '').trim();
+        this.adminState.page = 1;
+        if (this.adminState.searchTimer) clearTimeout(this.adminState.searchTimer);
+        this.adminState.searchTimer = setTimeout(() => this.renderAdminPanel(), 180);
     },
 
-    // =====================================================
-    // ADMIN AUTHENTICATION (In-memory Bearer session)
-    // =====================================================
-    async checkAuthStatus() {
-        if (!this.isBackendConfigured()) {
-            this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false, expiresAt: null };
-            this.authError = this.BACKEND_UNAVAILABLE_MSG;
-            if (this.activeTab === 'admin') this.renderAdminPanel();
-            return;
+    goToAdminPage(page) {
+        this.adminState.page = Math.max(1, Number(page) || 1);
+        this.renderAdminPanel();
+    },
+
+    async saveLocally(showConfirmation = true) {
+        if (!window.MasterDBStore) {
+            this.toast('Local storage helper failed to load.', 'error');
+            return false;
         }
+        const db = this._ensureWorkingDb();
+        const res = await MasterDBStore.saveLocalDraft(db);
+        if (!res.ok) {
+            this.toast(res.error || 'Failed to save draft locally.', 'error');
+            return false;
+        }
+        this.workingDb = this._clone(res.data);
+        this.dbSource = 'local_draft';
+        this.savedMeta = res.meta;
+        this.hasUnsavedEdits = false;
+        this._updateUnpublishedFlag();
+        this._applyWorkingDbToApp();
+        this.renderStatsBar();
+        this.renderAdminPanel();
+        if (showConfirmation) {
+            const counts = this._getCounts(this.workingDb);
+            this.toast(`Saved locally to ${res.storage === 'indexeddb' ? 'IndexedDB' : 'localStorage'} (${counts.franchises} franchises, ${counts.entries} entries).`, 'success');
+        }
+        return true;
+    },
+
+    exportMasterDatabase() {
         try {
-            const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/status'), {
-                headers: this.authHeaders(),
-                cache: 'no-store'
-            }, 8000);
-            const ct = res.headers.get('content-type') || '';
-            if (res.ok && ct.includes('application/json')) {
-                this.authStatus = await res.json();
-                if (!this.authStatus.authenticated && this.adminToken) {
-                    this.adminToken = null;
-                }
-            } else {
-                this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false, expiresAt: null };
-                this.authError = this.BACKEND_UNAVAILABLE_MSG;
-            }
-        } catch {
-            this.authStatus = { configured: false, mode: 'backend_unavailable', authenticated: false, expiresAt: null };
-            this.authError = this.BACKEND_UNAVAILABLE_MSG;
-        }
-        if (this.activeTab === 'admin') this.renderAdminPanel();
-    },
-
-    async submitBootstrap(e) {
-        if (e && typeof e.preventDefault === 'function') e.preventDefault();
-        return this.runGuarded('auth-bootstrap', async () => {
-            const pwInput = document.getElementById('admin-bootstrap-pw');
-            const submitBtn = document.getElementById('admin-bootstrap-submit');
-            const errEl = document.getElementById('admin-auth-error');
-            const password = pwInput ? pwInput.value : '';
-
-            const showErr = (msg) => {
-                this.authError = msg;
-                if (errEl) {
-                    errEl.textContent = msg;
-                    errEl.classList.remove('hidden');
-                }
-                this.toast(this.esc(msg), 'error');
-            };
-
-            if (password.length < 8) {
-                showErr('Admin password must be at least 8 characters long.');
-                if (pwInput) pwInput.focus();
-                return;
-            }
-
-            this.authError = '';
-            if (errEl) errEl.classList.add('hidden');
-            const origLabel = submitBtn ? submitBtn.textContent : '';
-            if (submitBtn) {
-                submitBtn.disabled = true;
-                submitBtn.textContent = 'Saving...';
-            }
-            try {
-                const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/bootstrap'), {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password })
-                });
-                const ct = res.headers.get('content-type') || '';
-                const data = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-                if (!res.ok) {
-                    const fallback = ct.includes('application/json')
-                        ? `Setup failed (HTTP ${res.status}).`
-                        : this.BACKEND_UNAVAILABLE_MSG;
-                    throw new Error(data.error || fallback);
-                }
-                if (!data.token) {
-                    throw new Error(this.BACKEND_UNAVAILABLE_MSG);
-                }
-                this.adminToken = data.token;
-                this.authStatus = { configured: true, mode: 'claimed', authenticated: true, expiresAt: data.expiresAt || null };
-                this.authError = '';
-                if (pwInput) pwInput.value = '';
-                this.toast('Admin password configured & signed in!', 'success');
-                await this.fetchAdminDashboard();
-            } catch (err) {
-                const msg = err && err.message ? err.message : 'Could not set admin password.';
-                showErr(msg);
-                // Refresh auth status in case the server mode changed (e.g. ADMIN_PASSCODE is active)
-                await this.checkAuthStatus();
-            } finally {
-                if (submitBtn) {
-                    submitBtn.disabled = false;
-                    submitBtn.textContent = origLabel || 'Set Admin Password & Unlock';
-                }
-            }
-        });
-    },
-
-    async submitLogin(e) {
-        if (e && typeof e.preventDefault === 'function') e.preventDefault();
-        return this.runGuarded('auth-login', async () => {
-            const pwInput = document.getElementById('admin-login-pw');
-            const submitBtn = document.getElementById('admin-login-submit');
-            const errEl = document.getElementById('admin-auth-error');
-            const password = pwInput ? pwInput.value : '';
-
-            const showErr = (msg) => {
-                this.authError = msg;
-                if (errEl) {
-                    errEl.textContent = msg;
-                    errEl.classList.remove('hidden');
-                }
-                this.toast(this.esc(msg), 'error');
-            };
-
-            if (!password) {
-                showErr('Please enter your admin password.');
-                if (pwInput) pwInput.focus();
-                return;
-            }
-
-            this.authError = '';
-            if (errEl) errEl.classList.add('hidden');
-            const origLabel = submitBtn ? submitBtn.textContent : '';
-            if (submitBtn) {
-                submitBtn.disabled = true;
-                submitBtn.textContent = 'Checking...';
-            }
-            try {
-                const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/login'), {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password })
-                });
-                const ct = res.headers.get('content-type') || '';
-                const data = ct.includes('application/json') ? await res.json().catch(() => ({})) : {};
-                if (!res.ok) {
-                    const fallback = ct.includes('application/json')
-                        ? `Sign-in failed (HTTP ${res.status}).`
-                        : this.BACKEND_UNAVAILABLE_MSG;
-                    throw new Error(data.error || fallback);
-                }
-                if (!data.token) {
-                    throw new Error(this.BACKEND_UNAVAILABLE_MSG);
-                }
-                this.adminToken = data.token;
-                this.authStatus.authenticated = true;
-                this.authStatus.expiresAt = data.expiresAt || null;
-                this.authError = '';
-                if (pwInput) pwInput.value = '';
-                this.toast('Signed in as Admin', 'success');
-                await this.fetchAdminDashboard();
-            } catch (err) {
-                showErr(err && err.message ? err.message : 'Invalid password.');
-            } finally {
-                if (submitBtn) {
-                    submitBtn.disabled = false;
-                    submitBtn.textContent = origLabel || 'Unlock Admin Import Manager';
-                }
-            }
-        });
-    },
-
-    async logout() {
-        return this.runGuarded('auth-logout', async () => {
-            this.stopPolling();
-            try {
-                if (this.isBackendConfigured()) {
-                    await this.fetchWithTimeout(this.apiUrl('/api/admin/auth/logout'), {
-                        method: 'POST',
-                        headers: this.authHeaders()
-                    }, 8000);
-                }
-            } catch {
-                // ignore
-            }
-            this.adminToken = null;
-            this.dashboard = null;
-            this.authStatus.authenticated = false;
-            this.authStatus.expiresAt = null;
-            this.authError = '';
-            await this.checkAuthStatus();
-            this.toast('Signed out of Admin Importer', 'info');
-        });
-    },
-
-    // =====================================================
-    // ADMIN IMPORT MANAGER DASHBOARD
-    // =====================================================
-    async fetchAdminDashboard() {
-        if (!this.authStatus.authenticated || !this.isBackendConfigured()) return;
-        try {
-            const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/import/status'), {
-                headers: this.authHeaders(),
-                cache: 'no-store'
-            }, 10000);
-            if (res.status === 401) {
-                this.adminToken = null;
-                this.authStatus.authenticated = false;
-                this.authStatus.expiresAt = null;
-                this.authError = 'Admin session expired. Please sign in again.';
-                this.stopPolling();
-                this.renderAdminPanel();
-                return;
-            }
-            if (!res.ok) throw new Error('Failed to load import status.');
-            this.dashboard = await res.json();
-            if (this.dashboard?.dbStats) {
-                this.serverStats = this.dashboard.dbStats;
-                if (window.WatchOrderDB) WatchOrderDB.serverStats = this.serverStats;
-                this.renderStatsBar();
-            }
-            this.renderAdminPanel();
-            this.syncPolling();
+            const db = this._ensureWorkingDb();
+            const exported = window.MasterDBStore
+                ? MasterDBStore.exportDatabaseJSON(db)
+                : WatchOrderDB.exportFullDatabaseJSON();
+            const blob = new Blob([JSON.stringify(exported, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = 'anitrack-master-database.json';
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+            const counts = this._getCounts(exported);
+            this.toast(`Exported anitrack-master-database.json (${counts.franchises} franchises, ${counts.entries} entries).`, 'success');
         } catch (err) {
-            this.stopPolling();
-            this.toast(this.esc(err.message || this.BACKEND_UNAVAILABLE_MSG), 'error');
+            this.toast(err?.message || 'Failed to export Master Database JSON.', 'error');
         }
     },
 
-    syncPolling() {
-        const active = this.activeTab === 'admin' && this.authStatus.authenticated
-            && (this.dashboard?.status === 'running' || this.dashboard?.status === 'discovering');
-        if (active && !this.pollTimer) {
-            this.pollTimer = setInterval(() => this.fetchAdminDashboard(), 2500);
-        } else if (!active && this.pollTimer) {
-            this.stopPolling();
-        }
-    },
-
-    stopPolling() {
-        if (this.pollTimer) {
-            clearInterval(this.pollTimer);
-            this.pollTimer = null;
-        }
-    },
-
-    async adminPost(path, body = {}, timeoutMs = 20000) {
-        if (!this.isBackendConfigured()) {
-            throw new Error(this.BACKEND_UNAVAILABLE_MSG);
-        }
-        const res = await this.fetchWithTimeout(this.apiUrl(path), {
-            method: 'POST',
-            headers: this.authHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify(body)
-        }, timeoutMs);
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 401) {
-            this.adminToken = null;
-            this.authStatus.authenticated = false;
-            this.renderAdminPanel();
-            throw new Error('Admin session expired. Please sign in again.');
-        }
-        if (!res.ok) throw new Error(data.error || 'Action failed.');
-        if (data.dashboard) {
-            this.dashboard = data.dashboard;
-            if (data.dashboard.dbStats) {
-                this.serverStats = data.dashboard.dbStats;
-                if (window.WatchOrderDB) WatchOrderDB.serverStats = this.serverStats;
-                this.renderStatsBar();
+    async loadPublishedDatabaseAction() {
+        const proceed = async () => {
+            if (!window.MasterDBStore) return;
+            const current = this._ensureWorkingDb();
+            // Always create a local backup before replacing draft
+            if (this.dbSource === 'local_draft' || this.hasUnpublishedChanges) {
+                await MasterDBStore.createLocalBackup(current, 'Before reloading Published Database');
             }
+            const res = await MasterDBStore.loadPublishedDatabase(true);
+            if (!res.ok || !res.data) {
+                this.toast(res.error || 'Could not load ./data/anitrack-master-database.json.', 'error');
+                return;
+            }
+            await MasterDBStore.discardLocalDraft();
+            this.workingDb = this._clone(res.data);
+            this.dbSource = 'published';
+            this.savedMeta = null;
+            this.hasUnsavedEdits = false;
+            this.editingFranchiseId = null;
+            this.editingFranchise = null;
+            this.pendingImport = null;
+            this._updateUnpublishedFlag();
+            this._applyWorkingDbToApp();
+            this.renderStatsBar();
             this.renderAdminPanel();
-            this.syncPolling();
+            const counts = this._getCounts(this.workingDb);
+            this.toast(`Loaded Published Database (${counts.franchises} franchises, ${counts.entries} entries).`, 'success');
+        };
+
+        if (this.hasUnpublishedChanges) {
+            if (window.app?.showConfirmDialog) {
+                app.showConfirmDialog(
+                    'Discard Unpublished Changes?',
+                    'Loading the Published Database from the repository will replace your local draft. A local backup will be saved first.',
+                    proceed
+                );
+                return;
+            }
         }
-        return data;
+        await proceed();
     },
 
-    async saveImporterConfig() {
-        const delayEl = document.getElementById('imp-delay-ms');
-        const batchEl = document.getElementById('imp-batch-size');
-        const updEl = document.getElementById('imp-update-existing');
-        const popEl = document.getElementById('imp-cat-popular');
-        const largeEl = document.getElementById('imp-cat-large');
-        const categories = [];
-        if (popEl?.checked) categories.push('popular');
-        if (largeEl?.checked) categories.push('large');
+    async toggleBackupsDrawer() {
+        this.showBackupsDrawer = !this.showBackupsDrawer;
+        if (this.showBackupsDrawer && window.MasterDBStore) {
+            this.backupsList = await MasterDBStore.listBackups();
+        }
+        this.renderAdminPanel();
+    },
+
+    async restoreBackup(backupId) {
+        if (!window.MasterDBStore) return;
+        const doRestore = async () => {
+            const current = this._ensureWorkingDb();
+            await MasterDBStore.createLocalBackup(current, 'Before restoring local backup');
+            const res = await MasterDBStore.restoreBackupById(backupId);
+            if (!res.ok) {
+                this.toast(res.error || 'Failed to restore backup.', 'error');
+                return;
+            }
+            this.workingDb = this._clone(res.data);
+            this.dbSource = 'local_draft';
+            this.savedMeta = res.meta;
+            this.hasUnsavedEdits = false;
+            this.editingFranchiseId = null;
+            this.editingFranchise = null;
+            this.showBackupsDrawer = false;
+            this._updateUnpublishedFlag();
+            this._applyWorkingDbToApp();
+            this.renderStatsBar();
+            this.renderAdminPanel();
+            this.toast('Local backup restored into your draft!', 'success');
+        };
+
+        if (this.hasUnpublishedChanges && window.app?.showConfirmDialog) {
+            app.showConfirmDialog(
+                'Restore Local Backup?',
+                'This will replace your current local draft with the selected backup (your current state will be backed up first).',
+                doRestore
+            );
+            return;
+        }
+        await doRestore();
+    },
+
+    // =====================================================
+    // JSON IMPORT WITH VALIDATION & BACKUP
+    // =====================================================
+    handleImportFile(event) {
+        const file = event?.target?.files?.[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = (ev) => {
+            this.stageImportJSON(String(ev?.target?.result || ''), file.name);
+        };
+        reader.onerror = () => this.toast('Failed to read JSON file.', 'error');
+        reader.readAsText(file);
+        if (event.target) event.target.value = '';
+    },
+
+    stageImportFromTextarea() {
+        const el = document.getElementById('admin-import-textarea');
+        if (!el || !el.value.trim()) {
+            this.toast('Paste JSON data or choose a .json file first.', 'warning');
+            return;
+        }
+        this.stageImportJSON(el.value.trim(), 'Pasted JSON');
+    },
+
+    stageImportJSON(rawText, fileName = 'import.json') {
+        let parsed;
         try {
-            await this.adminPost('/api/admin/import/config', {
-                delayMs: Number(delayEl?.value) || 1000,
-                batchSize: Number(batchEl?.value) || 25,
-                updateExisting: Boolean(updEl?.checked),
-                categories: categories.length ? categories : ['popular', 'large']
+            parsed = JSON.parse(rawText);
+        } catch (err) {
+            this.pendingImport = {
+                fileName,
+                validation: { valid: false, errors: [`Invalid JSON syntax: ${err.message}`], warnings: [], franchiseCount: 0, entryCount: 0, duplicateFranchiseIds: [], duplicateEntryIds: [], invalidRecords: [] }
+            };
+            this.renderAdminPanel();
+            this.toast('Invalid JSON syntax — import blocked.', 'error');
+            return;
+        }
+        const validation = MasterDBStore.validateDatabasePayload(parsed, { allowEmpty: false });
+        this.pendingImport = { fileName, validation };
+        this.renderAdminPanel();
+        if (!validation.valid) {
+            this.toast(validation.errors[0] || 'Invalid database JSON.', 'error');
+        } else {
+            this.toast(`Validated ${validation.franchiseCount} franchise(s) and ${validation.entryCount} entries. Confirm below to import.`, 'info');
+        }
+    },
+
+    cancelPendingImport() {
+        this.pendingImport = null;
+        this.renderAdminPanel();
+    },
+
+    async applyPendingImport(mode = 'replace') {
+        if (!this.pendingImport?.validation?.valid || !this.pendingImport.validation.normalized) return;
+        const incoming = this.pendingImport.validation.normalized;
+        const current = this._ensureWorkingDb();
+
+        // Always create a local backup before modifying/replacing draft!
+        await MasterDBStore.createLocalBackup(current, `Before JSON ${mode} (${this.pendingImport.fileName})`);
+
+        if (mode === 'merge') {
+            const merged = this._clone(current);
+            merged.franchises = { ...(merged.franchises || {}) };
+            Object.entries(incoming.franchises || {}).forEach(([id, fr]) => {
+                merged.franchises[id] = this._clone(fr);
             });
-        } catch (err) {
-            this.toast(this.esc(err.message), 'error');
+            this.workingDb = merged;
+        } else {
+            this.workingDb = this._clone(incoming);
         }
+
+        this.pendingImport = null;
+        this.hasUnsavedEdits = true;
+        this.dbSource = 'local_draft';
+        await this.saveLocally(false);
+        const counts = this._getCounts(this.workingDb);
+        this.toast(`Imported (${mode === 'merge' ? 'merged' : 'replaced'}) and saved locally: ${counts.franchises} franchises, ${counts.entries} entries. Backup created.`, 'success');
     },
 
-    async discoverCategories() {
-        return this.runGuarded('discover', async () => {
-            try {
-                await this.saveImporterConfig();
-                this.toast('Discovering all Chiaki franchise pages...', 'info');
-                if (this.dashboard) {
-                    this.dashboard.status = 'discovering';
-                    this.renderAdminPanel();
-                    this.syncPolling();
+    // =====================================================
+    // FRANCHISE CRUD (ADD / EDIT / DELETE)
+    // =====================================================
+    startAddFranchise() {
+        const today = new Date().toISOString().slice(0, 10);
+        this.editingFranchiseId = '__new__';
+        this.editingFranchise = {
+            id: '',
+            name: '',
+            alternativeNames: [],
+            description: '',
+            chiakiGroupId: null,
+            chiakiCategories: [],
+            adaptationStatus: 'unknown',
+            adaptationNotes: '',
+            accent: '#06b6d4',
+            secondary: '#6366f1',
+            coverUrl: '',
+            fallbackCover: '',
+            sourceReferences: [],
+            sourceUrl: '',
+            dataSource: 'manual',
+            verificationStatus: 'manual_import',
+            incompleteReason: null,
+            lastVerifiedDate: today,
+            entries: [],
+            orders: {}
+        };
+        this.editingOrderKey = 'recommended';
+        this.showEntryForm = false;
+        this.editingEntryIndex = -1;
+        this.renderAdminPanel();
+    },
+
+    startEditFranchise(franchiseId) {
+        const db = this._ensureWorkingDb();
+        const fr = db.franchises?.[franchiseId];
+        if (!fr) {
+            this.toast('Franchise not found in draft.', 'error');
+            return;
+        }
+        this.editingFranchiseId = franchiseId;
+        this.editingFranchise = this._clone(fr);
+        if (!Array.isArray(this.editingFranchise.entries)) this.editingFranchise.entries = [];
+        if (!this.editingFranchise.orders || typeof this.editingFranchise.orders !== 'object') this.editingFranchise.orders = {};
+        const existingOrderKeys = Object.keys(this.editingFranchise.orders).filter(k => Array.isArray(this.editingFranchise.orders[k]) && this.editingFranchise.orders[k].length > 0);
+        this.editingOrderKey = existingOrderKeys[0] || 'recommended';
+        this.showEntryForm = false;
+        this.editingEntryIndex = -1;
+        this.renderAdminPanel();
+    },
+
+    cancelEditFranchise() {
+        this.editingFranchiseId = null;
+        this.editingFranchise = null;
+        this.showEntryForm = false;
+        this.editingEntryIndex = -1;
+        this.renderAdminPanel();
+    },
+
+    _syncFranchiseFormFieldsToDraft() {
+        if (!this.editingFranchise) return;
+        const val = (id) => {
+            const el = document.getElementById(id);
+            return el ? el.value : undefined;
+        };
+        const f = this.editingFranchise;
+        if (val('ed-fr-name') !== undefined) f.name = val('ed-fr-name').trim();
+        if (val('ed-fr-id') !== undefined && this.editingFranchiseId === '__new__') f.id = val('ed-fr-id').trim();
+        if (val('ed-fr-alts') !== undefined) f.alternativeNames = val('ed-fr-alts').split(',').map(s => s.trim()).filter(Boolean);
+        if (val('ed-fr-desc') !== undefined) f.description = val('ed-fr-desc').trim();
+        if (val('ed-fr-cover') !== undefined) f.coverUrl = val('ed-fr-cover').trim();
+        if (val('ed-fr-accent') !== undefined) f.accent = val('ed-fr-accent').trim() || '#06b6d4';
+        if (val('ed-fr-adaptation') !== undefined) f.adaptationStatus = val('ed-fr-adaptation');
+        if (val('ed-fr-adaptation-notes') !== undefined) f.adaptationNotes = val('ed-fr-adaptation-notes').trim();
+        if (val('ed-fr-source-url') !== undefined) f.sourceUrl = val('ed-fr-source-url').trim();
+        if (val('ed-fr-verification') !== undefined) f.verificationStatus = val('ed-fr-verification');
+    },
+
+    async saveEditedFranchise() {
+        if (!this.editingFranchise) return;
+        this._syncFranchiseFormFieldsToDraft();
+        const f = this.editingFranchise;
+        if (!f.name) {
+            this.toast('Franchise name is required.', 'error');
+            return;
+        }
+        const isNew = this.editingFranchiseId === '__new__';
+        const finalId = isNew ? (f.id || `fr-${this.slugify(f.name)}`) : this.editingFranchiseId;
+        const db = this._ensureWorkingDb();
+        if (!db.franchises) db.franchises = {};
+        if (isNew && db.franchises[finalId]) {
+            this.toast(`Franchise ID "${finalId}" already exists. Choose a unique ID.`, 'error');
+            return;
+        }
+        f.id = finalId;
+        f.lastVerifiedDate = new Date().toISOString().slice(0, 10);
+
+        const normalized = window.MasterDBStore ? MasterDBStore.normalizeFranchise(f) : f;
+        db.franchises[finalId] = normalized;
+        this.editingFranchiseId = null;
+        this.editingFranchise = null;
+        this.showEntryForm = false;
+        this.editingEntryIndex = -1;
+        this.hasUnsavedEdits = true;
+        this.dbSource = 'local_draft';
+        await this.saveLocally(false);
+        this.toast(`${isNew ? 'Added' : 'Updated'} "${this.esc(normalized.name)}" and saved locally!`, 'success');
+    },
+
+    deleteFranchise(franchiseId) {
+        const db = this._ensureWorkingDb();
+        const fr = db.franchises?.[franchiseId];
+        if (!fr) return;
+        const doDelete = async () => {
+            await MasterDBStore.createLocalBackup(db, `Before deleting "${fr.name}"`);
+            delete db.franchises[franchiseId];
+            if (this.editingFranchiseId === franchiseId) {
+                this.editingFranchiseId = null;
+                this.editingFranchise = null;
+            }
+            this.hasUnsavedEdits = true;
+            this.dbSource = 'local_draft';
+            await this.saveLocally(false);
+            this.toast(`Deleted "${this.esc(fr.name)}" from local draft (backup saved).`, 'success');
+        };
+        if (window.app?.showConfirmDialog) {
+            app.showConfirmDialog(
+                'Delete Franchise?',
+                `Delete "${fr.name}" from your local draft database? A local backup will be created first. The Published Database on GitHub is not affected until you export and commit.`,
+                doDelete
+            );
+            return;
+        }
+        doDelete();
+    },
+
+    // =====================================================
+    // ENTRY CRUD INSIDE FRANCHISE EDITOR
+    // =====================================================
+    openEntryForm(idx = -1) {
+        this._syncFranchiseFormFieldsToDraft();
+        this.editingEntryIndex = idx;
+        this.showEntryForm = true;
+        this.renderAdminPanel();
+    },
+
+    closeEntryForm() {
+        this._syncFranchiseFormFieldsToDraft();
+        this.showEntryForm = false;
+        this.editingEntryIndex = -1;
+        this.renderAdminPanel();
+    },
+
+    saveEntryInEditor() {
+        this._syncFranchiseFormFieldsToDraft();
+        if (!this.editingFranchise) return;
+        const frId = this.editingFranchise.id || `fr-${this.slugify(this.editingFranchise.name || 'new')}`;
+        const v = (id) => (document.getElementById(id)?.value ?? '').trim();
+
+        const titleEng = v('ed-en-title');
+        if (!titleEng) {
+            this.toast('Entry English title is required.', 'error');
+            return;
+        }
+        const category = v('ed-en-category') === 'manga' ? 'manga' : 'anime';
+        const format = v('ed-en-format') || (category === 'manga' ? 'Manga' : 'TV Series');
+        const existing = this.editingEntryIndex >= 0 ? this.editingFranchise.entries[this.editingEntryIndex] : null;
+        const rawKey = v('ed-en-key') || existing?.key || this.slugify(titleEng);
+        const entryId = existing?.entryId || `${frId}::${rawKey}`;
+
+        const entryObj = {
+            ...(existing ? this._clone(existing) : {}), // Preserve unknown entry fields!
+            entryId,
+            franchiseId: frId,
+            key: rawKey,
+            category,
+            titles: {
+                ...(existing?.titles || {}),
+                english: titleEng,
+                romanji: v('ed-en-romaji') || titleEng,
+                japanese: v('ed-en-jp'),
+                alternatives: v('ed-en-alts').split(',').map(s => s.trim()).filter(Boolean)
+            },
+            externalIds: {
+                ...(existing?.externalIds || {}),
+                mal: v('ed-en-mal') || null,
+                anilist: v('ed-en-anilist') || null,
+                kitsu: v('ed-en-kitsu') || null
+            },
+            format,
+            year: v('ed-en-year') ? Number(v('ed-en-year')) : null,
+            releaseDate: v('ed-en-release') || v('ed-en-year'),
+            episodes: category === 'anime' && v('ed-en-count') ? Number(v('ed-en-count')) : (existing?.episodes ?? null),
+            chapters: category === 'manga' && v('ed-en-count') ? Number(v('ed-en-count')) : (existing?.chapters ?? null),
+            role: v('ed-en-role') || 'essential',
+            relation: v('ed-en-relation'),
+            coverUrl: v('ed-en-cover'),
+            sourceUrl: v('ed-en-source-url'),
+            note: v('ed-en-note'),
+            watchOrderPosition: existing?.watchOrderPosition || (this.editingFranchise.entries.length + 1),
+            dataSource: existing?.dataSource || 'manual'
+        };
+
+        if (this.editingEntryIndex >= 0) {
+            this.editingFranchise.entries[this.editingEntryIndex] = entryObj;
+        } else {
+            this.editingFranchise.entries.push(entryObj);
+            // Automatically append to the currently selected order sequence for convenience
+            if (!this.editingFranchise.orders) this.editingFranchise.orders = {};
+            const defaultOrder = category === 'manga' ? 'reading' : this.editingOrderKey;
+            if (!Array.isArray(this.editingFranchise.orders[defaultOrder])) {
+                this.editingFranchise.orders[defaultOrder] = [];
+            }
+            if (!this.editingFranchise.orders[defaultOrder].includes(entryId)) {
+                this.editingFranchise.orders[defaultOrder].push(entryId);
+            }
+        }
+
+        this.showEntryForm = false;
+        this.editingEntryIndex = -1;
+        this.renderAdminPanel();
+        this.toast(existing ? 'Entry updated (click Save Franchise to apply).' : 'Entry added (click Save Franchise to apply).', 'info');
+    },
+
+    deleteEntryInEditor(idx) {
+        this._syncFranchiseFormFieldsToDraft();
+        if (!this.editingFranchise) return;
+        const removed = this.editingFranchise.entries[idx];
+        if (!removed) return;
+        this.editingFranchise.entries.splice(idx, 1);
+        if (this.editingFranchise.orders) {
+            Object.keys(this.editingFranchise.orders).forEach(k => {
+                if (Array.isArray(this.editingFranchise.orders[k])) {
+                    this.editingFranchise.orders[k] = this.editingFranchise.orders[k].filter(id => id !== removed.entryId && id !== removed.key);
                 }
-                const data = await this.adminPost('/api/admin/import/discover', { bypassCache: false }, 60000);
-                this.toast(`Discovered ${data.summary?.discovered || 0} unique franchises across ${data.summary?.pagesScanned || 0} pages!`, 'success');
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-                this.fetchAdminDashboard();
-            }
-        });
+            });
+        }
+        this.renderAdminPanel();
     },
 
-    async startImportAll() {
-        return this.runGuarded('start-import', async () => {
-            try {
-                await this.saveImporterConfig();
-                const upd = Boolean(document.getElementById('imp-update-existing')?.checked);
-                await this.adminPost('/api/admin/import/start', { autoDiscoverIfEmpty: true, updateExisting: upd });
-                this.toast('Bulk Chiaki import started in background.', 'success');
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
+    // =====================================================
+    // WATCH ORDER / READING ORDER SEQUENCE EDITOR
+    // =====================================================
+    selectOrderKey(key) {
+        this._syncFranchiseFormFieldsToDraft();
+        this.editingOrderKey = key;
+        this.renderAdminPanel();
     },
 
-    async pauseImport() {
-        return this.runGuarded('pause-import', async () => {
-            try {
-                await this.adminPost('/api/admin/import/pause');
-                this.toast('Pause requested — finishing current franchise safely.', 'info');
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
+    _getOrderEntryIds(fr, orderKey) {
+        if (!fr.orders || !Array.isArray(fr.orders[orderKey])) return [];
+        const entryMap = new Map(fr.entries.map(e => [e.entryId, e]));
+        const keyMap = new Map(fr.entries.map(e => [e.key, e.entryId]));
+        return fr.orders[orderKey]
+            .map(ref => entryMap.has(ref) ? ref : (keyMap.get(ref) || null))
+            .filter(Boolean);
     },
 
-    async resumeImport() {
-        return this.runGuarded('resume-import', async () => {
-            try {
-                await this.adminPost('/api/admin/import/resume');
-                this.toast('Resumed bulk import queue.', 'success');
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
+    addEntryToOrder(entryId) {
+        this._syncFranchiseFormFieldsToDraft();
+        const fr = this.editingFranchise;
+        if (!fr) return;
+        if (!fr.orders) fr.orders = {};
+        const list = this._getOrderEntryIds(fr, this.editingOrderKey);
+        if (!list.includes(entryId)) list.push(entryId);
+        fr.orders[this.editingOrderKey] = list;
+        this.renderAdminPanel();
     },
 
-    async retryFailed() {
-        return this.runGuarded('retry-failed', async () => {
-            try {
-                await this.adminPost('/api/admin/import/retry-failed');
-                this.toast('Re-queued failed franchises.', 'info');
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
+    removeEntryFromOrder(entryId) {
+        this._syncFranchiseFormFieldsToDraft();
+        const fr = this.editingFranchise;
+        if (!fr?.orders) return;
+        fr.orders[this.editingOrderKey] = this._getOrderEntryIds(fr, this.editingOrderKey).filter(id => id !== entryId);
+        this.renderAdminPanel();
     },
 
-    async importSelectedGroups() {
-        return this.runGuarded('import-groups', async () => {
-            const input = document.getElementById('imp-selected-groups');
-            const raw = input ? input.value : '';
-            const ids = raw.split(/[\s,;]+/).map(s => s.replace(/[^\d]/g, '')).filter(Boolean);
-            if (!ids.length) {
-                this.toast('Enter one or more Chiaki group IDs (comma-separated).', 'error');
-                return;
-            }
-            try {
-                await this.adminPost('/api/admin/import/start', { groupIds: ids, updateExisting: true });
-                if (input) input.value = '';
-                this.toast(`Queued ${ids.length} Chiaki franchise group(s).`, 'success');
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
+    moveOrderEntry(entryId, dir) {
+        this._syncFranchiseFormFieldsToDraft();
+        const fr = this.editingFranchise;
+        if (!fr?.orders) return;
+        const list = this._getOrderEntryIds(fr, this.editingOrderKey);
+        const idx = list.indexOf(entryId);
+        const target = dir === 'up' ? idx - 1 : idx + 1;
+        if (idx === -1 || target < 0 || target >= list.length) return;
+        [list[idx], list[target]] = [list[target], list[idx]];
+        fr.orders[this.editingOrderKey] = list;
+        this.renderAdminPanel();
     },
 
-    async importByMalId() {
-        return this.runGuarded('import-mal', async () => {
-            const input = document.getElementById('imp-mal-id');
-            const malId = (input ? input.value : '').replace(/[^\d]/g, '');
-            if (!malId) {
-                this.toast('Enter a valid MyAnimeList anime ID.', 'error');
-                return;
-            }
-            try {
-                this.toast(`Looking up MAL #${malId} on Chiaki...`, 'info');
-                const data = await this.adminPost('/api/admin/import/by-mal', { malId }, 30000);
-                if (input) input.value = '';
-                this.toast(`Imported "${this.esc(data.franchise?.name || '')}" (${data.franchise?.entries?.length || 0} entries)!`, 'success');
-                if (window.app && window.WatchOrderDB) {
-                    await WatchOrderDB.syncMatchedWithServer(app.entries);
-                    app.render();
-                }
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
-    },
-
-    async uploadJSONFile(e) {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const upd = Boolean(document.getElementById('imp-update-existing')?.checked ?? true);
-        return this.runGuarded('upload-json', async () => {
-            try {
-                const text = await file.text();
-                const payload = JSON.parse(text);
-                const data = await this.adminPost('/api/admin/db/import-json', { payload, updateExisting: upd }, 30000);
-                const s = data.summary;
-                this.toast(`JSON imported: +${s.franchisesAdded} franchises, ${s.franchisesUpdated} updated, +${s.entriesAdded} entries (${s.duplicatesSkipped} duplicates skipped).`, 'success');
-                await this.fetchAdminDashboard();
-                if (window.app && window.WatchOrderDB) {
-                    await WatchOrderDB.syncMatchedWithServer(app.entries);
-                    app.render();
-                }
-            } catch (err) {
-                this.toast(`JSON import failed: ${this.esc(err.message)}`, 'error');
-            } finally {
-                e.target.value = '';
-            }
-        });
-    },
-
-    async uploadCSVFile(e) {
-        const file = e.target.files?.[0];
-        if (!file) return;
-        const upd = Boolean(document.getElementById('imp-update-existing')?.checked ?? true);
-        return this.runGuarded('upload-csv', async () => {
-            try {
-                const csvText = await file.text();
-                const res = await this.fetchWithTimeout(this.apiUrl(`/api/admin/db/import-csv?updateExisting=${upd}`), {
-                    method: 'POST',
-                    headers: this.authHeaders({ 'Content-Type': 'text/csv' }),
-                    body: csvText
-                }, 30000);
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.error || 'CSV import failed.');
-                const s = data.summary;
-                this.toast(`CSV imported: +${s.franchisesAdded} franchises, ${s.franchisesUpdated} updated, +${s.entriesAdded} entries.`, 'success');
-                await this.fetchAdminDashboard();
-                if (window.app && window.WatchOrderDB) {
-                    await WatchOrderDB.syncMatchedWithServer(app.entries);
-                    app.render();
-                }
-            } catch (err) {
-                this.toast(`CSV import failed: ${this.esc(err.message)}`, 'error');
-            } finally {
-                e.target.value = '';
-            }
-        });
-    },
-
-    async deleteFranchise(id) {
-        return this.runGuarded(`delete-${id}`, async () => {
-            try {
-                const res = await this.fetchWithTimeout(this.apiUrl(`/api/admin/db/franchises/${encodeURIComponent(id)}`), {
-                    method: 'DELETE',
-                    headers: this.authHeaders()
-                }, 12000);
-                const data = await res.json();
-                if (!res.ok) throw new Error(data.error || 'Delete failed.');
-                this.toast('Removed franchise from Master DB (your personal library is unchanged).', 'info');
-                this.fetchBrowsePage(this.browseState.page);
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
-    },
-
-    async exportFullDatabase() {
-        return this.runGuarded('export-db', async () => {
-            try {
-                const res = await this.fetchWithTimeout(this.apiUrl('/api/admin/db/export'), {
-                    headers: this.authHeaders(),
-                    cache: 'no-store'
-                }, 30000);
-                if (!res.ok) throw new Error('Admin sign-in required to export full database.');
-                const blob = await res.blob();
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `anitrack-master-watch-orders-${new Date().toISOString().slice(0, 10)}.json`;
-                a.click();
-                URL.revokeObjectURL(url);
-                this.toast('Exported complete Master Watch Order Database JSON!', 'success');
-            } catch (err) {
-                this.toast(this.esc(err.message), 'error');
-            }
-        });
-    },
-
+    // =====================================================
+    // RENDER ADMIN PANEL
+    // =====================================================
     renderAdminPanel() {
         const panel = document.getElementById('master-panel-admin');
         if (!panel) return;
+        this.renderStatsBar();
 
-        if (!this.authStatus.authenticated) {
-            const errBox = `<div id="admin-auth-error" class="${this.authError ? '' : 'hidden '}text-[11px] text-rose-200 bg-rose-500/15 border border-rose-500/35 rounded-xl px-3 py-2 leading-snug">${this.esc(this.authError)}</div>`;
-            if (this.authStatus.mode === 'backend_unavailable') {
-                const cfgHint = !this.isBackendConfigured()
-                    ? `<p class="text-[11px] text-slate-400 leading-relaxed">If this site is hosted on GitHub Pages, deploy the Node.js backend (for example on Render) and set <code>DEFAULT_PRODUCTION_API_BASE_URL</code> in <code>js/api-config.js</code>.</p>`
-                    : '';
-                panel.innerHTML = `
-                    <div class="max-w-md mx-auto my-6 bg-slate-950/90 border border-amber-500/30 rounded-2xl p-5 space-y-3">
-                        <div class="flex items-center gap-2 text-amber-300 font-bold text-sm">
-                            <i class="fa-solid fa-plug-circle-xmark"></i>
-                            <span>Admin Backend Unavailable</span>
-                        </div>
-                        <p class="text-xs text-amber-100 leading-relaxed font-semibold">${this.esc(this.BACKEND_UNAVAILABLE_MSG)}</p>
-                        ${cfgHint}
-                        <p class="text-[11px] text-slate-500 leading-relaxed">Your Anime, Manga, and Watch Order tracking continue to work normally offline.</p>
-                        <button type="button" onclick="ImporterUI.authError=''; ImporterUI.checkAuthStatus();" class="w-full py-2.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 cursor-pointer">Retry Connection</button>
-                    </div>
-                `;
-            } else if (this.authStatus.mode === 'needs_setup') {
-                panel.innerHTML = `
-                    <form novalidate onsubmit="ImporterUI.submitBootstrap(event)" class="max-w-md mx-auto my-6 bg-slate-950/90 border border-cyber-cyan/30 rounded-2xl p-5 space-y-3">
-                        <div class="flex items-center gap-2 text-cyber-cyan font-bold text-sm">
-                            <i class="fa-solid fa-shield-halved"></i>
-                            <span>First-Run Admin Setup</span>
-                        </div>
-                        <p class="text-xs text-slate-400 leading-relaxed">
-                            No <code>ADMIN_PASSCODE</code> secret is configured yet. Create an admin password once (stored hashed on the server with scrypt) to lock the Bulk Franchise Import Manager.
-                        </p>
-                        <input id="admin-bootstrap-pw" type="password" autocomplete="new-password" placeholder="Choose admin password (min 8 chars)" class="w-full bg-slate-900 border border-slate-700 focus:border-cyber-cyan rounded-xl px-3 py-2.5 text-xs text-white outline-none">
-                        ${errBox}
-                        <button id="admin-bootstrap-submit" type="submit" class="w-full py-2.5 rounded-xl text-xs font-bold bg-gradient-to-r from-cyber-cyan to-brand-500 text-slate-950 hover:brightness-110 active:scale-95 transition-transform cursor-pointer">Set Admin Password &amp; Unlock</button>
-                    </form>
-                `;
-            } else {
-                const envHint = this.authStatus.mode === 'env'
-                    ? `<div class="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-xl px-3 py-2 leading-snug">Password is currently locked by the <code>ADMIN_PASSCODE</code> server environment secret. If you just removed it in Secrets, refresh or restart/republish the app to switch to First-Run Admin Setup.</div>`
-                    : '';
-                panel.innerHTML = `
-                    <form novalidate onsubmit="ImporterUI.submitLogin(event)" class="max-w-md mx-auto my-6 bg-slate-950/90 border border-indigo-500/30 rounded-2xl p-5 space-y-3">
-                        <div class="flex items-center gap-2 text-indigo-300 font-bold text-sm">
-                            <i class="fa-solid fa-lock"></i>
-                            <span>Admin Sign-In Required</span>
-                        </div>
-                        <p class="text-xs text-slate-400 leading-relaxed">
-                            Bulk Chiaki importing, CSV/JSON database updates, and full exports are restricted to authenticated admins.
-                        </p>
-                        ${envHint}
-                        <input id="admin-login-pw" type="password" autocomplete="current-password" placeholder="Enter admin password" class="w-full bg-slate-900 border border-slate-700 focus:border-indigo-400 rounded-xl px-3 py-2.5 text-xs text-white outline-none">
-                        ${errBox}
-                        <button id="admin-login-submit" type="submit" class="w-full py-2.5 rounded-xl text-xs font-bold bg-indigo-500 hover:bg-indigo-400 text-white active:scale-95 transition-transform cursor-pointer">Unlock Admin Import Manager</button>
-                    </form>
-                `;
-            }
+        if (this.editingFranchise) {
+            panel.innerHTML = this._renderFranchiseEditorHTML();
             return;
         }
 
-        const d = this.dashboard;
-        if (!d) {
-            panel.innerHTML = `<div class="p-6 text-center text-xs text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-2 text-cyber-cyan"></i>Loading Admin Import Dashboard...</div>`;
-            return;
-        }
+        const db = this._ensureWorkingDb();
+        const counts = this._getCounts(db);
+        const filtered = this._filterFranchises(this.adminState.q);
+        const total = filtered.length;
+        const totalPages = Math.max(1, Math.ceil(total / this.adminState.limit));
+        if (this.adminState.page > totalPages) this.adminState.page = totalPages;
+        const start = (this.adminState.page - 1) * this.adminState.limit;
+        const pageItems = filtered.slice(start, start + this.adminState.limit);
 
-        const st = d.stats || {};
-        const statusColor = d.status === 'running' || d.status === 'discovering'
-            ? 'text-cyber-cyan border-cyber-cyan/40 bg-cyber-cyan/10'
-            : d.status === 'completed'
-                ? 'text-emerald-300 border-emerald-500/40 bg-emerald-500/10'
-                : d.status === 'paused'
-                    ? 'text-amber-300 border-amber-500/40 bg-amber-500/10'
-                    : d.status === 'stopped_error'
-                        ? 'text-rose-300 border-rose-500/40 bg-rose-500/10'
-                        : 'text-slate-300 border-slate-700 bg-slate-900';
+        const statusHeadline = this.hasUnsavedEdits
+            ? `<span class="text-amber-300 font-bold">Unsaved Changes</span>`
+            : this.dbSource === 'local_draft'
+                ? `<span class="text-indigo-300 font-bold">Local Draft</span>${this.hasUnpublishedChanges ? ' · <span class="text-amber-300">Unpublished Changes</span>' : ' · <span class="text-emerald-300">Matches Published</span>'}`
+                : `<span class="text-emerald-300 font-bold">Published Database</span> (read-only repo baseline)`;
 
-        const lastSuccess = st.lastSuccessfulImport ? new Date(st.lastSuccessfulImport).toLocaleString() : 'Never';
-        const isBusy = d.status === 'running' || d.status === 'discovering';
+        const pendingHTML = this.pendingImport ? this._renderPendingImportHTML() : '';
+        const backupsHTML = this.showBackupsDrawer ? this._renderBackupsDrawerHTML() : '';
 
         panel.innerHTML = `
             <div class="space-y-3.5">
-                <!-- Header status & lock -->
-                <div class="flex flex-wrap items-center justify-between gap-2">
-                    <div class="flex flex-wrap items-center gap-2">
-                        <span class="px-2.5 py-1 rounded-lg border text-[11px] font-bold uppercase tracking-wider ${statusColor}">${this.esc(d.status.replace('_', ' '))}</span>
-                        <span class="text-[11px] text-slate-400">Last import: ${this.esc(lastSuccess)}</span>
+                <!-- Local Status & Workflow Bar -->
+                <div class="bg-slate-950/90 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <div class="text-xs text-slate-300">
+                            <i class="fa-solid fa-database text-cyber-cyan mr-1.5"></i>
+                            Status: ${statusHeadline}
+                            ${this.savedMeta?.savedAt ? `<span class="text-[10px] text-slate-500 ml-2">Last saved ${this.esc(new Date(this.savedMeta.savedAt).toLocaleString())} (${this.esc(this.savedMeta.storage || 'browser')})</span>` : ''}
+                        </div>
+                        <span class="text-[10px] text-slate-400">${counts.franchises} franchises · ${counts.entries} entries</span>
                     </div>
-                    <div class="flex items-center gap-2">
-                        <button type="button" onclick="ImporterUI.fetchAdminDashboard()" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"><i class="fa-solid fa-rotate"></i></button>
-                        <button type="button" onclick="ImporterUI.logout()" class="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-[11px] text-slate-300"><i class="fa-solid fa-right-from-bracket mr-1"></i>Lock</button>
+
+                    <div class="flex flex-wrap gap-1.5">
+                        <button type="button" onclick="ImporterUI.startAddFranchise()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-gradient-to-r from-cyber-cyan to-brand-500 text-slate-950 hover:brightness-110 cursor-pointer"><i class="fa-solid fa-plus mr-1"></i>Add Franchise</button>
+                        <button type="button" onclick="ImporterUI.saveLocally(true)" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"><i class="fa-solid fa-floppy-disk mr-1"></i>Save Locally</button>
+                        <button type="button" onclick="ImporterUI.exportMasterDatabase()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer"><i class="fa-solid fa-download mr-1"></i>Export Master Database</button>
+                        <label class="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 cursor-pointer inline-flex items-center">
+                            <i class="fa-solid fa-file-import mr-1 text-cyber-cyan"></i>Import JSON
+                            <input type="file" accept=".json,application/json" onchange="ImporterUI.handleImportFile(event)" class="hidden">
+                        </label>
+                        <button type="button" onclick="ImporterUI.loadPublishedDatabaseAction()" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer"><i class="fa-solid fa-rotate mr-1"></i>Load Published Database</button>
+                        <button type="button" onclick="ImporterUI.toggleBackupsDrawer()" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-amber-300 border border-amber-500/30 cursor-pointer"><i class="fa-solid fa-clock-rotate-left mr-1"></i>Restore Local Backup</button>
                     </div>
                 </div>
 
-                <!-- Source Limitation Notice -->
-                <div class="p-3 rounded-xl bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 leading-relaxed">
-                    <i class="fa-solid fa-circle-info mr-1"></i>${this.esc(d.sourceNotice)}
-                </div>
+                ${pendingHTML}
+                ${backupsHTML}
 
-                <!-- Dashboard KPI Grid -->
-                <div class="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Discovered Groups</span>
-                        <span class="text-sm font-black text-white">${(st.totalDiscovered || 0).toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Imported Franchises</span>
-                        <span class="text-sm font-black text-emerald-300">${(st.totalImported || 0).toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Anime Entries Added</span>
-                        <span class="text-sm font-black text-cyber-cyan">${(st.totalEntriesImported || 0).toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Pending Queue</span>
-                        <span class="text-sm font-black text-indigo-300">${(d.pendingCount || 0).toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Failed Imports</span>
-                        <span class="text-sm font-black text-rose-300">${(st.totalFailed || 0).toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Duplicates Skipped</span>
-                        <span class="text-sm font-black text-amber-300">${(st.totalDuplicatesSkipped || 0).toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Updated Records</span>
-                        <span class="text-sm font-black text-brand-300">${(st.totalUpdated || 0).toLocaleString()}</span>
-                    </div>
-                    <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-2.5">
-                        <span class="text-[10px] text-slate-400 block">Progress</span>
-                        <span class="text-sm font-black text-cyber-cyan">${d.progressPct || 0}%</span>
-                    </div>
-                </div>
-
-                <!-- Progress Bar -->
-                <div class="w-full bg-slate-950 rounded-full h-2.5 overflow-hidden border border-slate-800 p-0.5">
-                    <div class="h-full rounded-full bg-gradient-to-r from-cyber-cyan to-indigo-500 transition-all duration-300" style="width:${d.progressPct || 0}%"></div>
-                </div>
-
-                <!-- Controls & Rate-Limit Config -->
-                <div class="bg-slate-950/80 border border-slate-800 rounded-2xl p-3 space-y-3">
-                    <div class="flex flex-wrap items-center gap-2">
-                        <button type="button" ${isBusy ? 'disabled' : ''} onclick="ImporterUI.discoverCategories()" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-800 hover:bg-slate-700 text-white border border-slate-700 disabled:opacity-40">
-                            <i class="fa-solid fa-magnifying-glass mr-1"></i>Discover All Pages
-                        </button>
-                        <button type="button" ${isBusy ? 'disabled' : ''} onclick="ImporterUI.startImportAll()" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-gradient-to-r from-cyber-cyan to-brand-500 text-slate-950 hover:brightness-110 disabled:opacity-40">
-                            <i class="fa-solid fa-play mr-1"></i>Import All
-                        </button>
-                        <button type="button" ${!isBusy ? 'disabled' : ''} onclick="ImporterUI.pauseImport()" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 disabled:opacity-40">
-                            <i class="fa-solid fa-pause mr-1"></i>Pause
-                        </button>
-                        <button type="button" ${isBusy || !(d.pendingCount > 0) ? 'disabled' : ''} onclick="ImporterUI.resumeImport()" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border border-emerald-500/40 disabled:opacity-40">
-                            <i class="fa-solid fa-forward mr-1"></i>Resume
-                        </button>
-                        <button type="button" ${!(st.totalFailed > 0) ? 'disabled' : ''} onclick="ImporterUI.retryFailed()" class="px-3 py-1.5 rounded-xl text-xs font-bold bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/40 disabled:opacity-40">
-                            <i class="fa-solid fa-rotate-right mr-1"></i>Retry Failed (${st.totalFailed || 0})
-                        </button>
-                    </div>
-
-                    <div class="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px] text-slate-300">
-                        <label class="flex items-center justify-between gap-2 bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-800">
-                            <span>Delay (ms)</span>
-                            <input id="imp-delay-ms" type="number" min="800" max="5000" step="100" value="${d.delayMs || 1000}" onchange="ImporterUI.saveImporterConfig()" class="w-16 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-right text-white">
-                        </label>
-                        <label class="flex items-center justify-between gap-2 bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-800">
-                            <span>Batch Size</span>
-                            <input id="imp-batch-size" type="number" min="1" max="100" value="${d.batchSize || 25}" onchange="ImporterUI.saveImporterConfig()" class="w-14 bg-slate-950 border border-slate-700 rounded px-1.5 py-0.5 text-right text-white">
-                        </label>
-                        <label class="flex items-center gap-2 bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-800 cursor-pointer">
-                            <input id="imp-update-existing" type="checkbox" ${d.updateExisting ? 'checked' : ''} onchange="ImporterUI.saveImporterConfig()" class="rounded bg-slate-950 border-slate-700 text-cyber-cyan">
-                            <span>Update existing</span>
-                        </label>
-                    </div>
-
-                    <div class="flex flex-wrap items-center gap-4 text-[11px] text-slate-400">
-                        <span class="font-semibold text-slate-300">Chiaki categories:</span>
-                        <label class="flex items-center gap-1.5 cursor-pointer">
-                            <input id="imp-cat-popular" type="checkbox" ${d.categories?.includes('popular') ? 'checked' : ''} onchange="ImporterUI.saveImporterConfig()" class="rounded bg-slate-950 border-slate-700 text-cyber-cyan">
-                            <span>Popular</span>
-                        </label>
-                        <label class="flex items-center gap-1.5 cursor-pointer">
-                            <input id="imp-cat-large" type="checkbox" ${d.categories?.includes('large') ? 'checked' : ''} onchange="ImporterUI.saveImporterConfig()" class="rounded bg-slate-950 border-slate-700 text-cyber-cyan">
-                            <span>Large</span>
-                        </label>
-                    </div>
-                </div>
-
-                <!-- Direct Batch / MAL Lookup + JSON / CSV Manual Importers -->
-                <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2">
-                        <span class="text-[11px] font-bold text-slate-200 block">Import Selected Chiaki Group ID(s)</span>
-                        <div class="flex gap-1.5">
-                            <input id="imp-selected-groups" type="text" placeholder="e.g. 910, 4274, 7734" class="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none">
-                            <button type="button" onclick="ImporterUI.importSelectedGroups()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-500 hover:bg-indigo-400 text-white shrink-0">Queue</button>
+                <!-- Paste JSON helper (collapsible via details) -->
+                <details class="bg-slate-950/70 border border-slate-800 rounded-xl px-3.5 py-2">
+                    <summary class="text-[11px] font-semibold text-slate-300 cursor-pointer select-none">Paste JSON directly or view manual GitHub publishing steps</summary>
+                    <div class="pt-3 space-y-2.5">
+                        <textarea id="admin-import-textarea" rows="3" placeholder='Paste master database JSON ({"schemaVersion":3,"franchises":{...}}) or single franchise JSON...' class="w-full bg-slate-900 border border-slate-800 focus:border-cyber-cyan rounded-xl px-3 py-2 text-[11px] text-slate-200 font-mono outline-none"></textarea>
+                        <button type="button" onclick="ImporterUI.stageImportFromTextarea()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-800 hover:bg-slate-700 text-cyber-cyan border border-cyber-cyan/30 cursor-pointer">Validate Pasted JSON</button>
+                        <div class="p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 text-[11px] text-slate-400 leading-relaxed">
+                            <strong class="text-slate-200">Manual GitHub Publishing Workflow:</strong>
+                            1. Edit franchises &amp; click <strong>Save Locally</strong>.
+                            2. Click <strong>Export Master Database</strong> (downloads <code>anitrack-master-database.json</code>).
+                            3. Replace <code>data/anitrack-master-database.json</code> (and <code>public/data/anitrack-master-database.json</code> if using Vite build) in your GitHub repo and commit.
+                            4. GitHub Pages automatically publishes the update for all visitors.
                         </div>
                     </div>
-                    <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3 space-y-2">
-                        <span class="text-[11px] font-bold text-slate-200 block">Import Any Franchise by MAL Anime ID</span>
-                        <div class="flex gap-1.5">
-                            <input id="imp-mal-id" type="text" placeholder="e.g. 20 (Naruto)" class="flex-1 min-w-0 bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-white outline-none">
-                            <button type="button" onclick="ImporterUI.importByMalId()" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyber-cyan text-slate-950 shrink-0">Fetch</button>
-                        </div>
+                </details>
+
+                <!-- Search & Franchise CRUD List -->
+                <div class="space-y-2">
+                    <div class="flex items-center justify-between gap-2">
+                        <input type="text" value="${this.esc(this.adminState.q)}" oninput="ImporterUI.onAdminSearch(this.value)" placeholder="Filter franchises to edit or delete..." class="flex-1 bg-slate-950 border border-slate-800 focus:border-cyber-cyan rounded-xl px-3 py-2 text-xs text-slate-200 outline-none">
+                        <span class="text-[11px] text-slate-400 shrink-0">${total} found</span>
                     </div>
-                </div>
 
-                <div class="flex flex-wrap items-center gap-2">
-                    <label class="px-3 py-1.5 rounded-xl bg-cyber-cyan/15 hover:bg-cyber-cyan/25 text-cyber-cyan border border-cyber-cyan/30 text-xs font-bold cursor-pointer flex items-center gap-1.5">
-                        <i class="fa-solid fa-file-code"></i><span>Import JSON</span>
-                        <input type="file" accept=".json,application/json" onchange="ImporterUI.uploadJSONFile(event)" class="hidden">
-                    </label>
-                    <label class="px-3 py-1.5 rounded-xl bg-indigo-500/15 hover:bg-indigo-500/25 text-indigo-300 border border-indigo-500/30 text-xs font-bold cursor-pointer flex items-center gap-1.5">
-                        <i class="fa-solid fa-file-csv"></i><span>Import CSV</span>
-                        <input type="file" accept=".csv,text/csv" onchange="ImporterUI.uploadCSVFile(event)" class="hidden">
-                    </label>
-                    <button type="button" onclick="ImporterUI.exportFullDatabase()" class="px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5">
-                        <i class="fa-solid fa-download"></i><span>Export Full DB JSON</span>
-                    </button>
-                </div>
+                    <div class="space-y-1.5">
+                        ${pageItems.map(fr => {
+                            const entries = Array.isArray(fr.entries) ? fr.entries : [];
+                            const orderCount = Object.keys(fr.orders || {}).filter(k => fr.orders[k]?.length > 0).length;
+                            return `
+                                <div class="bg-slate-950/85 border border-slate-800 rounded-xl px-3 py-2.5 flex items-center justify-between gap-2">
+                                    <div class="min-w-0 flex-1">
+                                        <div class="flex flex-wrap items-center gap-1.5">
+                                            <span class="text-xs font-bold text-white truncate">${this.esc(fr.name)}</span>
+                                            <code class="text-[9px] text-slate-500 bg-slate-900 px-1.5 py-0.5 rounded border border-slate-800">${this.esc(fr.id)}</code>
+                                        </div>
+                                        <p class="text-[10px] text-slate-400 mt-0.5">${entries.length} entries · ${orderCount} order list${orderCount === 1 ? '' : 's'} · Updated ${this.esc(fr.lastVerifiedDate || '-')}</p>
+                                    </div>
+                                    <div class="flex items-center gap-1.5 shrink-0">
+                                        <button type="button" onclick="ImporterUI.startEditFranchise('${this.esc(fr.id)}')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-cyber-cyan/15 hover:bg-cyber-cyan/25 text-cyber-cyan border border-cyber-cyan/30 cursor-pointer"><i class="fa-solid fa-pen mr-1"></i>Edit</button>
+                                        <button type="button" onclick="ImporterUI.deleteFranchise('${this.esc(fr.id)}')" class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer"><i class="fa-solid fa-trash"></i></button>
+                                    </div>
+                                </div>
+                            `;
+                        }).join('')}
+                        ${pageItems.length === 0 ? `<div class="p-6 text-center text-xs text-slate-500">No franchises match your search.</div>` : ''}
+                    </div>
 
-                ${d.failedItems?.length ? `
-                    <div class="bg-rose-950/30 border border-rose-500/30 rounded-xl p-3 space-y-1.5 max-h-36 overflow-y-auto">
-                        <span class="text-[11px] font-bold text-rose-300 block">Failed Imports (${d.failedItems.length})</span>
-                        ${d.failedItems.slice(0, 20).map(f => `
-                            <div class="text-[10px] text-rose-200/90 flex justify-between gap-2">
-                                <span class="truncate">#${this.esc(f.groupId)} ${this.esc(f.name)} — ${this.esc(f.reason)}</span>
-                                <span class="shrink-0 text-rose-400">x${f.attempts}</span>
+                    ${totalPages > 1 ? `
+                        <div class="flex items-center justify-between pt-1 text-[11px] text-slate-400">
+                            <span>Page ${this.adminState.page} of ${totalPages}</span>
+                            <div class="flex gap-1.5">
+                                <button type="button" onclick="ImporterUI.goToAdminPage(${this.adminState.page - 1})" ${this.adminState.page <= 1 ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer">Prev</button>
+                                <button type="button" onclick="ImporterUI.goToAdminPage(${this.adminState.page + 1})" ${this.adminState.page >= totalPages ? 'disabled' : ''} class="px-2.5 py-1 rounded-lg bg-slate-900 border border-slate-800 disabled:opacity-40 cursor-pointer">Next</button>
                             </div>
-                        `).join('')}
+                        </div>
+                    ` : ''}
+                </div>
+            </div>
+        `;
+    },
+
+    _renderPendingImportHTML() {
+        const p = this.pendingImport;
+        const v = p.validation;
+        if (!v.valid) {
+            return `
+                <div class="bg-rose-500/10 border border-rose-500/40 rounded-xl p-3.5 space-y-2 text-xs">
+                    <div class="font-bold text-rose-300"><i class="fa-solid fa-circle-xmark mr-1"></i>Import Validation Failed (${this.esc(p.fileName)})</div>
+                    <ul class="list-disc list-inside text-rose-200 text-[11px] space-y-0.5">
+                        ${v.errors.map(e => `<li>${this.esc(e)}</li>`).join('')}
+                    </ul>
+                    <button type="button" onclick="ImporterUI.cancelPendingImport()" class="px-3 py-1 rounded-lg bg-slate-900 text-slate-200 border border-slate-700 text-[11px] cursor-pointer">Dismiss</button>
+                </div>
+            `;
+        }
+        return `
+            <div class="bg-cyan-500/10 border border-cyber-cyan/40 rounded-xl p-3.5 space-y-2.5 text-xs">
+                <div class="font-bold text-cyber-cyan"><i class="fa-solid fa-circle-check mr-1"></i>Ready to Import: ${this.esc(p.fileName)}</div>
+                <p class="text-[11px] text-slate-200">
+                    Detected <strong>${v.franchiseCount}</strong> franchise(s) and <strong>${v.entryCount}</strong> total entries.
+                    A local backup will be created automatically before modifying your draft. The Published Database on GitHub will NOT be changed.
+                </p>
+                ${v.warnings.length ? `
+                    <div class="text-[11px] text-amber-200 bg-amber-500/10 border border-amber-500/30 rounded-lg p-2 space-y-0.5">
+                        ${v.warnings.slice(0, 6).map(w => `<div>• ${this.esc(w)}</div>`).join('')}
                     </div>
                 ` : ''}
+                <div class="flex flex-wrap gap-2">
+                    <button type="button" onclick="ImporterUI.applyPendingImport('replace')" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-amber-600 hover:bg-amber-500 text-slate-950 cursor-pointer">Replace Local Draft</button>
+                    <button type="button" onclick="ImporterUI.applyPendingImport('merge')" class="px-3 py-1.5 rounded-lg text-xs font-bold bg-cyber-cyan hover:brightness-110 text-slate-950 cursor-pointer">Merge Into Local Draft</button>
+                    <button type="button" onclick="ImporterUI.cancelPendingImport()" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-slate-300 border border-slate-700 cursor-pointer">Cancel</button>
+                </div>
+            </div>
+        `;
+    },
 
-                <!-- Recent Activity Log -->
-                <div class="bg-slate-950/90 border border-slate-800 rounded-xl p-3 space-y-1.5">
-                    <span class="text-[11px] font-bold text-slate-300 block">Recent Import Activity</span>
-                    <div class="max-h-40 overflow-y-auto space-y-1 font-mono text-[10px]">
-                        ${(d.recentLogs || []).length === 0
-                            ? '<div class="text-slate-500">No import activity yet. Click "Discover All Pages" or enter a MAL/Group ID above.</div>'
-                            : d.recentLogs.map(l => {
-                                const c = l.level === 'error' ? 'text-rose-300' : l.level === 'warn' ? 'text-amber-300' : l.level === 'success' ? 'text-emerald-300' : 'text-slate-400';
-                                return `<div class="${c} break-words">[${this.esc(new Date(l.at).toLocaleTimeString())}] ${this.esc(l.message)}</div>`;
-                            }).join('')}
+    _renderBackupsDrawerHTML() {
+        return `
+            <div class="bg-amber-500/5 border border-amber-500/30 rounded-xl p-3.5 space-y-2">
+                <div class="flex items-center justify-between">
+                    <span class="text-xs font-bold text-amber-300"><i class="fa-solid fa-clock-rotate-left mr-1"></i>Local Backups (Latest ${MasterDBStore?.MAX_BACKUPS || 10})</span>
+                    <button type="button" onclick="ImporterUI.toggleBackupsDrawer()" class="text-[11px] text-slate-400 hover:text-white cursor-pointer">Close</button>
+                </div>
+                ${this.backupsList.length === 0
+                    ? `<p class="text-[11px] text-slate-400">No local backups yet. Backups are created automatically before imports, deletes, or reloading the published database.</p>`
+                    : `<div class="space-y-1.5 max-h-48 overflow-y-auto">
+                        ${this.backupsList.map(b => `
+                            <div class="flex items-center justify-between gap-2 bg-slate-950/90 border border-slate-800 rounded-lg px-3 py-2 text-[11px]">
+                                <div class="min-w-0">
+                                    <div class="text-slate-200 font-semibold truncate">${this.esc(b.reason)}</div>
+                                    <div class="text-[10px] text-slate-500">${this.esc(new Date(b.createdAt).toLocaleString())} · ${b.franchiseCount} franchises · ${b.entryCount} entries</div>
+                                </div>
+                                <button type="button" onclick="ImporterUI.restoreBackup('${this.esc(b.id)}')" class="px-2.5 py-1 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-200 border border-amber-500/40 font-bold text-[10px] shrink-0 cursor-pointer">Restore</button>
+                            </div>
+                        `).join('')}
+                    </div>`
+                }
+            </div>
+        `;
+    },
+
+    _renderFranchiseEditorHTML() {
+        const f = this.editingFranchise;
+        const isNew = this.editingFranchiseId === '__new__';
+        const orderIds = this._getOrderEntryIds(f, this.editingOrderKey);
+        const orderIdSet = new Set(orderIds);
+        const entryById = new Map(f.entries.map(e => [e.entryId, e]));
+        const unassigned = f.entries.filter(e => !orderIdSet.has(e.entryId));
+        const editingEntry = this.editingEntryIndex >= 0 ? f.entries[this.editingEntryIndex] : null;
+
+        return `
+            <div class="space-y-4">
+                <div class="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800">
+                    <h4 class="text-sm font-extrabold text-white flex items-center gap-2">
+                        <i class="fa-solid ${isNew ? 'fa-plus text-cyber-cyan' : 'fa-pen text-indigo-400'}"></i>
+                        <span>${isNew ? 'Add New Franchise' : `Edit Franchise: ${this.esc(f.name)}`}</span>
+                    </h4>
+                    <div class="flex gap-2">
+                        <button type="button" onclick="ImporterUI.cancelEditFranchise()" class="px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 cursor-pointer">Cancel</button>
+                        <button type="button" onclick="ImporterUI.saveEditedFranchise()" class="px-3.5 py-1.5 rounded-lg text-xs font-bold bg-emerald-600 hover:bg-emerald-500 text-white cursor-pointer"><i class="fa-solid fa-floppy-disk mr-1"></i>Save Franchise Locally</button>
                     </div>
+                </div>
+
+                <!-- Franchise Metadata -->
+                <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 text-xs">
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Franchise Name *</label>
+                        <input id="ed-fr-name" type="text" value="${this.esc(f.name)}" placeholder="e.g. Demon Slayer" class="w-full bg-slate-900 border border-slate-700 focus:border-cyber-cyan rounded-lg px-2.5 py-2 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Franchise ID ${isNew ? '(optional auto-slug)' : '(locked)'}</label>
+                        <input id="ed-fr-id" type="text" value="${this.esc(f.id)}" ${isNew ? '' : 'readonly'} placeholder="e.g. fr-demon-slayer" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-slate-200 font-mono outline-none ${isNew ? '' : 'opacity-60'}">
+                    </div>
+                    <div class="sm:col-span-2">
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Alternative Names (comma-separated)</label>
+                        <input id="ed-fr-alts" type="text" value="${this.esc((f.alternativeNames || []).join(', '))}" placeholder="Kimetsu no Yaiba, KnY" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white outline-none">
+                    </div>
+                    <div class="sm:col-span-2">
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Description</label>
+                        <textarea id="ed-fr-desc" rows="2" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white outline-none">${this.esc(f.description)}</textarea>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Cover Image URL</label>
+                        <input id="ed-fr-cover" type="url" value="${this.esc(f.coverUrl)}" placeholder="https://..." class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Source URL</label>
+                        <input id="ed-fr-source-url" type="url" value="${this.esc(f.sourceUrl)}" placeholder="https://chiaki.site/..." class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Adaptation Status</label>
+                        <select id="ed-fr-adaptation" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white outline-none">
+                            ${['unknown', 'anime_original', 'completed_adaptation', 'manga_ongoing', 'ln_ongoing', 'partial_adaptation'].map(opt =>
+                                `<option value="${opt}" ${f.adaptationStatus === opt ? 'selected' : ''}>${opt.replace(/_/g, ' ')}</option>`
+                            ).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Verification Status</label>
+                        <select id="ed-fr-verification" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white outline-none">
+                            ${['manual_import', 'curated_baseline', 'verified_chiaki', 'incomplete'].map(opt =>
+                                `<option value="${opt}" ${f.verificationStatus === opt ? 'selected' : ''}>${opt.replace(/_/g, ' ')}</option>`
+                            ).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Accent Color</label>
+                        <input id="ed-fr-accent" type="text" value="${this.esc(f.accent || '#06b6d4')}" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white font-mono outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[10px] uppercase font-bold text-slate-400 mb-1">Adaptation Notes</label>
+                        <input id="ed-fr-adaptation-notes" type="text" value="${this.esc(f.adaptationNotes)}" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-white outline-none">
+                    </div>
+                </div>
+
+                <!-- Entries Manager -->
+                <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                    <div class="flex items-center justify-between gap-2">
+                        <h5 class="text-xs font-bold text-cyber-cyan"><i class="fa-solid fa-list mr-1"></i>Entries (${f.entries.length}) — Anime, Manga, Movies, OVAs, Specials</h5>
+                        <button type="button" onclick="ImporterUI.openEntryForm(-1)" class="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-cyber-cyan text-slate-950 cursor-pointer"><i class="fa-solid fa-plus mr-1"></i>Add Entry</button>
+                    </div>
+
+                    ${this.showEntryForm ? this._renderEntryFormHTML(editingEntry) : ''}
+
+                    <div class="space-y-1.5 max-h-60 overflow-y-auto pr-1">
+                        ${f.entries.map((e, idx) => `
+                            <div class="bg-slate-900/90 border border-slate-800 rounded-lg px-2.5 py-2 flex items-center justify-between gap-2 text-[11px]">
+                                <div class="min-w-0 flex-1">
+                                    <div class="font-bold text-white truncate">
+                                        <span class="px-1.5 py-0.5 mr-1 rounded text-[9px] uppercase border ${e.category === 'manga' ? 'bg-pink-500/15 text-pink-300 border-pink-500/30' : 'bg-brand-500/15 text-brand-300 border-brand-500/30'}">${this.esc(e.format || e.category || 'TV')}</span>
+                                        ${this.esc(e.titles?.english || 'Untitled')}
+                                    </div>
+                                    <div class="text-[10px] text-slate-400 truncate">
+                                        Role: ${this.esc(e.role || 'essential')}${e.year ? ` · ${e.year}` : ''}${e.category === 'manga' && e.chapters ? ` · ${e.chapters} ch` : (e.episodes ? ` · ${e.episodes} ep` : '')}${e.externalIds?.mal ? ` · MAL:${this.esc(e.externalIds.mal)}` : ''}${e.externalIds?.anilist ? ` · AL:${this.esc(e.externalIds.anilist)}` : ''}
+                                    </div>
+                                </div>
+                                <div class="flex gap-1 shrink-0">
+                                    <button type="button" onclick="ImporterUI.openEntryForm(${idx})" class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-cyber-cyan text-[10px] cursor-pointer"><i class="fa-solid fa-pen"></i></button>
+                                    <button type="button" onclick="ImporterUI.deleteEntryInEditor(${idx})" class="px-2 py-1 rounded bg-slate-800 hover:bg-rose-500/20 text-rose-300 text-[10px] cursor-pointer"><i class="fa-solid fa-trash"></i></button>
+                                </div>
+                            </div>
+                        `).join('')}
+                        ${f.entries.length === 0 ? `<div class="text-center text-[11px] text-slate-500 py-3">No entries yet. Click "Add Entry" to add anime, manga, movies, OVAs, or specials.</div>` : ''}
+                    </div>
+                </div>
+
+                <!-- Watch Order & Reading Order Editor -->
+                <div class="bg-slate-950/80 border border-slate-800 rounded-xl p-3.5 space-y-2.5">
+                    <div class="flex flex-wrap items-center justify-between gap-2">
+                        <h5 class="text-xs font-bold text-indigo-300"><i class="fa-solid fa-arrow-down-1-9 mr-1"></i>Watch Order &amp; Reading Order</h5>
+                        <select onchange="ImporterUI.selectOrderKey(this.value)" class="bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-1 text-[11px] text-white outline-none">
+                            ${this.ORDER_KEYS.map(k => `<option value="${k}" ${this.editingOrderKey === k ? 'selected' : ''}>${this.esc(window.WatchOrderDB?.ORDER_TYPE_LABELS?.[k] || k)} (${this._getOrderEntryIds(f, k).length})</option>`).join('')}
+                        </select>
+                    </div>
+
+                    <div class="space-y-1">
+                        ${orderIds.map((eid, i) => {
+                            const e = entryById.get(eid);
+                            if (!e) return '';
+                            return `
+                                <div class="flex items-center justify-between gap-2 bg-slate-900 border border-slate-800 rounded-lg px-2.5 py-1.5 text-[11px]">
+                                    <span class="text-slate-200 truncate"><strong class="text-cyber-cyan mr-1.5">${i + 1}.</strong>${this.esc(e.titles?.english || eid)} <span class="text-slate-500">(${this.esc(e.format || e.category)})</span></span>
+                                    <div class="flex gap-1 shrink-0">
+                                        <button type="button" onclick="ImporterUI.moveOrderEntry('${this.esc(eid)}', 'up')" ${i === 0 ? 'disabled' : ''} class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 disabled:opacity-30 cursor-pointer"><i class="fa-solid fa-chevron-up text-[9px]"></i></button>
+                                        <button type="button" onclick="ImporterUI.moveOrderEntry('${this.esc(eid)}', 'down')" ${i === orderIds.length - 1 ? 'disabled' : ''} class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 disabled:opacity-30 cursor-pointer"><i class="fa-solid fa-chevron-down text-[9px]"></i></button>
+                                        <button type="button" onclick="ImporterUI.removeEntryFromOrder('${this.esc(eid)}')" class="px-1.5 py-0.5 rounded bg-slate-800 hover:bg-rose-500/20 text-rose-300 cursor-pointer"><i class="fa-solid fa-xmark text-[9px]"></i></button>
+                                    </div>
+                                </div>
+                            `;
+                        }).join('')}
+                        ${orderIds.length === 0 ? `<div class="text-[11px] text-slate-500 py-2">No entries in this order list yet. Add entries below.</div>` : ''}
+                    </div>
+
+                    ${unassigned.length > 0 ? `
+                        <div class="pt-2 border-t border-slate-800/70">
+                            <div class="text-[10px] uppercase font-bold text-slate-500 mb-1.5">Add to ${this.esc(window.WatchOrderDB?.ORDER_TYPE_LABELS?.[this.editingOrderKey] || this.editingOrderKey)}:</div>
+                            <div class="flex flex-wrap gap-1.5">
+                                ${unassigned.map(e => `
+                                    <button type="button" onclick="ImporterUI.addEntryToOrder('${this.esc(e.entryId)}')" class="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-slate-300 hover:text-white border border-slate-700 text-[10px] cursor-pointer">+ ${this.esc(e.titles?.english || e.key)}</button>
+                                `).join('')}
+                            </div>
+                        </div>
+                    ` : ''}
+                </div>
+            </div>
+        `;
+    },
+
+    _renderEntryFormHTML(e) {
+        const isEdit = !!e;
+        const cat = e?.category || 'anime';
+        return `
+            <div class="bg-slate-900 border border-cyber-cyan/30 rounded-xl p-3 space-y-2.5 text-[11px]">
+                <div class="font-bold text-cyber-cyan">${isEdit ? 'Edit Entry' : 'Add New Entry'}</div>
+                <div class="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <div class="sm:col-span-2">
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">English Title *</label>
+                        <input id="ed-en-title" type="text" value="${this.esc(e?.titles?.english || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Category</label>
+                        <select id="ed-en-category" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                            <option value="anime" ${cat !== 'manga' ? 'selected' : ''}>Anime</option>
+                            <option value="manga" ${cat === 'manga' ? 'selected' : ''}>Manga / Novel</option>
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Romaji Title</label>
+                        <input id="ed-en-romaji" type="text" value="${this.esc(e?.titles?.romanji || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Japanese Title</label>
+                        <input id="ed-en-jp" type="text" value="${this.esc(e?.titles?.japanese || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Format</label>
+                        <select id="ed-en-format" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                            ${this.ENTRY_FORMATS.map(fmt => `<option value="${fmt}" ${(e?.format || 'TV Series') === fmt ? 'selected' : ''}>${fmt}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Year</label>
+                        <input id="ed-en-year" type="number" value="${this.esc(e?.year ?? '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Episodes / Chapters</label>
+                        <input id="ed-en-count" type="number" value="${this.esc(cat === 'manga' ? (e?.chapters ?? '') : (e?.episodes ?? ''))}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Role</label>
+                        <select id="ed-en-role" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                            ${['essential', 'optional', 'side_story', 'recap'].map(r => `<option value="${r}" ${(e?.role || 'essential') === r ? 'selected' : ''}>${r.replace('_', ' ')}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">MAL ID</label>
+                        <input id="ed-en-mal" type="text" value="${this.esc(e?.externalIds?.mal || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">AniList ID</label>
+                        <input id="ed-en-anilist" type="text" value="${this.esc(e?.externalIds?.anilist || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Kitsu ID</label>
+                        <input id="ed-en-kitsu" type="text" value="${this.esc(e?.externalIds?.kitsu || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Entry Key (optional)</label>
+                        <input id="ed-en-key" type="text" value="${this.esc(e?.key || '')}" placeholder="auto-slug" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white font-mono outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Release Date Text</label>
+                        <input id="ed-en-release" type="text" value="${this.esc(e?.releaseDate || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Relation</label>
+                        <input id="ed-en-relation" type="text" value="${this.esc(e?.relation || '')}" placeholder="Sequel, Prequel, Spin-off" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div class="sm:col-span-2">
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Alternative Titles (comma-separated)</label>
+                        <input id="ed-en-alts" type="text" value="${this.esc((e?.titles?.alternatives || []).join(', '))}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Cover URL</label>
+                        <input id="ed-en-cover" type="url" value="${this.esc(e?.coverUrl || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div class="sm:col-span-2">
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Note</label>
+                        <input id="ed-en-note" type="text" value="${this.esc(e?.note || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-[9px] uppercase text-slate-400 mb-0.5">Source URL</label>
+                        <input id="ed-en-source-url" type="url" value="${this.esc(e?.sourceUrl || '')}" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-white outline-none">
+                    </div>
+                </div>
+                <div class="flex justify-end gap-2">
+                    <button type="button" onclick="ImporterUI.closeEntryForm()" class="px-3 py-1 rounded-lg bg-slate-800 text-slate-300 cursor-pointer">Cancel</button>
+                    <button type="button" onclick="ImporterUI.saveEntryInEditor()" class="px-3 py-1 rounded-lg bg-cyber-cyan text-slate-950 font-bold cursor-pointer">${isEdit ? 'Update Entry' : 'Add Entry'}</button>
                 </div>
             </div>
         `;
     }
 };
 
-window.ImporterUI = ImporterUI;
+if (typeof window !== 'undefined') {
+    window.ImporterUI = ImporterUI;
+}

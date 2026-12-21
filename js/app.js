@@ -67,8 +67,9 @@ class AniTrackApp {
             FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs).map(x => x.id)
         );
         this.render();
-        this.syncMasterDBMatches(false);
-        // Idle-prefetch importer UI so clicking Master DB / Admin Importer opens instantly
+        // Non-blocking load of Local Admin Draft (if present) or Published Master Database JSON
+        this.loadLocalMasterDatabase();
+        // Idle-prefetch Master DB & Local Admin Editor script so opening it feels instant
         const prefetch = () => this.ensureImporterLoaded().catch(() => {});
         if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
             window.requestIdleCallback(prefetch, { timeout: 2500 });
@@ -141,7 +142,7 @@ class AniTrackApp {
     setupPWA() {
         if ('serviceWorker' in navigator) {
             window.addEventListener('load', () => {
-                navigator.serviceWorker.register('./service-worker.js?v=8.0', { scope: './' })
+                navigator.serviceWorker.register('./service-worker.js?v=8.5', { scope: './' })
                     .then((reg) => {
                         if (reg && typeof reg.update === 'function') reg.update().catch(() => {});
                     })
@@ -2884,30 +2885,46 @@ class AniTrackApp {
         this.syncMasterDBMatches(notify);
     }
 
-    syncMasterDBMatches(notify = false) {
-        if (!window.WatchOrderDB || typeof WatchOrderDB.syncMatchedWithServer !== 'function') return;
-        if (this._serverMatchTimer) clearTimeout(this._serverMatchTimer);
-        this._serverMatchTimer = setTimeout(async () => {
-            const prevActive = new Set(this._lastActiveMasterIds || []);
-            const res = await WatchOrderDB.syncMatchedWithServer(this.entries);
-            if (!res.connected || res.aborted) return;
-            // Skip DOM churn completely if server stats & matched franchises did not change!
-            if (!res.changed) return;
-            if (window.FranchiseModule && typeof FranchiseModule.invalidateCache === 'function') {
-                FranchiseModule.invalidateCache();
+    async loadLocalMasterDatabase() {
+        if (!window.MasterDBStore || !window.WatchOrderDB) return;
+        try {
+            // Load published database metadata into cache without overwriting any local draft
+            const pubPromise = MasterDBStore.loadPublishedDatabase(false);
+            const draftRes = await MasterDBStore.loadLocalDraft();
+
+            let loaded = false;
+            if (draftRes.exists && draftRes.data) {
+                loaded = WatchOrderDB.applyFullDatabase(draftRes.data, 'local_draft', draftRes.meta || null);
+                // Keep published fingerprint cached in background for "Unpublished Changes" detection
+                pubPromise.catch(() => {});
+            } else {
+                const pubRes = await pubPromise;
+                if (pubRes.ok && pubRes.data) {
+                    loaded = WatchOrderDB.applyFullDatabase(pubRes.data, 'published', null);
+                    // Preserve any legacy patch bundle non-destructively (never deletes storage key)
+                    if (draftRes.legacyPatch && Array.isArray(draftRes.legacyPatch.franchises)) {
+                        WatchOrderDB.loadUpdates(draftRes.legacyPatch);
+                    }
+                }
             }
-            const afterActive = FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs);
-            const afterIds = new Set(afterActive.map(x => x.id));
-            const added = afterActive.filter(x => !prevActive.has(x.id));
-            if (notify && added.length === 1) {
-                this.showToast(`Activated "${this.escapeHTML(added[0].franchise.name)}" Watch Order!`, 'success');
-            } else if (notify && added.length > 1) {
-                this.showToast(`Activated ${added.length} Watch Order franchises!`, 'success');
+
+            if (loaded) {
+                if (window.FranchiseModule && typeof FranchiseModule.invalidateCache === 'function') {
+                    FranchiseModule.invalidateCache();
+                }
+                this._lastActiveMasterIds = new Set(
+                    FranchiseModule.getActiveMasterFranchises(this.entries, this.watchOrderPrefs).map(x => x.id)
+                );
+                this.renderStats();
+                if (this.activeCategory === 'franchise') this.renderGrid();
             }
-            this._lastActiveMasterIds = afterIds;
-            this.renderStats();
-            if (this.activeCategory === 'franchise') this.renderGrid();
-        }, 220);
+        } catch (err) {
+            console.warn('Static Master DB load fallback:', err);
+        }
+    }
+
+    syncMasterDBMatches() {
+        // Static-first build: all matching runs instantaneously in-memory via O(1) WatchOrderDB indexes
     }
 
     addMasterEntryToLibrary(franchiseId, entryId) {
@@ -2945,10 +2962,10 @@ class AniTrackApp {
             title: entry.titles.english,
             titleEnglish: entry.titles.english,
             titleRomanji: entry.titles.romanji || entry.titles.english,
-            category: 'anime',
+            category: entry.category === 'manga' ? 'manga' : 'anime',
             status: 'active',
             currentProgress: 0,
-            totalProgress: entry.episodes || 0,
+            totalProgress: entry.category === 'manga' ? (entry.chapters || entry.totalProgress || 0) : (entry.episodes || 0),
             externalRating: 0,
             ratingSource: '',
             ratingUpdatedAt: '',
@@ -2993,7 +3010,7 @@ class AniTrackApp {
         if (this._importerLoadPromise) return this._importerLoadPromise;
         this._importerLoadPromise = new Promise((resolve, reject) => {
             const script = document.createElement('script');
-            script.src = 'js/importer-ui.js?v=8.4';
+            script.src = 'js/importer-ui.js?v=8.5';
             script.async = true;
             script.onload = () => {
                 if (window.ImporterUI) resolve(window.ImporterUI);
